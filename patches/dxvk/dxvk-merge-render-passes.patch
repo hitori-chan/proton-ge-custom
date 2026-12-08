@@ -1,0 +1,1445 @@
+dxvk: merge a render pass into a later one on its attachments (dxvk.mergeRenderPasses)
+
+On a tiler (tiler mode, descriptor sets), a render pass whose attachments a
+later pass uses again waits, its secondary command buffers kept, while the
+passes between touch neither its attachments nor read what it wrote; the
+later pass then runs as one rendering instance with it, as DXMT's
+flushCommands joins Metal encoders. A conflict, a clear or a command that
+needs the pass ends the wait. Off by default; on for Grim Dawn, whose point
+lights draw into one rgba16f target in three passes with five between.
+
+Grim Dawn (32-bit, 2560x1600, its max set, proton-ge-custom 11.17-1, linux-asahi
+r245, mesa r345): 72.4-72.9 fps against 70.6-72.1 and 0.49-0.50 against 0.52
+J a frame (SoC), two cycles, the warm-up dropped; the shots alike.
+
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 28741ea..7c70d14 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -81,6 +81,17 @@ namespace dxvk {
+     // Set up renderdoc capture helper
+     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
+       m_framesToCapture = parseFrameCaptureEnv();
++
++    // Render pass merging needs the secondary command buffers of tiler mode,
++    // and descriptor sets, whose writes report every resource a draw reads
++    m_merge.enabled = m_device->config().mergeRenderPasses
++      && m_device->perfHints().preferRenderPassOps
++      && !m_features.any(DxvkContextFeature::DescriptorHeap,
++                         DxvkContextFeature::DescriptorBuffer,
++                         DxvkContextFeature::DebugUtils);
++
++    if (m_device->config().mergeRenderPasses)
++      Logger::info(str::format("Render pass merging: ", m_merge.enabled ? "enabled" : "unavailable (needs tiler mode and descriptor sets)"));
+   }
+   
+   
+@@ -128,11 +139,16 @@ namespace dxvk {
+ 
+ 
+   void DxvkContext::endFrame() {
++    this->flushDeferredPassForCommand();
++
+     this->endRenderPass(true);
+ 
+     m_renderPassIndex = 0u;
+     m_frameCount += 1u;
+ 
++    if (unlikely(m_merge.enabled))
++      mergeLogFrame();
++
+     endFrameCapture();
+   }
+ 
+@@ -140,6 +156,8 @@ namespace dxvk {
+   void DxvkContext::flushCommandList(
+     const VkDebugUtilsLabelEXT*       reason,
+           uint64_t                    submissionId) {
++    this->flushDeferredPassForCommand();
++
+     // If necessary, block any async queue on previous command completion
+     if (m_submitWaitId)
+       m_cmd->waitFence(m_trackingFence, std::exchange(m_submitWaitId, 0ull));
+@@ -165,6 +183,8 @@ namespace dxvk {
+ 
+ 
+   Rc<DxvkCommandList> DxvkContext::beginExternalRendering() {
++    this->flushDeferredPassForCommand();
++
+     // Flush and invalidate everything
+     endCurrentCommands();
+     beginCurrentCommands();
+@@ -174,11 +194,15 @@ namespace dxvk {
+ 
+   
+   void DxvkContext::beginQuery(const Rc<DxvkQuery>& query) {
++    this->flushDeferredPassForCommand();
++
+     m_queryManager.enableQuery(m_cmd, query);
+   }
+ 
+ 
+   void DxvkContext::endQuery(const Rc<DxvkQuery>& query) {
++    this->flushDeferredPassForCommand();
++
+     m_queryManager.disableQuery(m_cmd, query);
+   }
+   
+@@ -189,6 +213,8 @@ namespace dxvk {
+     const Rc<DxvkImageView>&    srcView,
+     const VkOffset3D*           srcOffsets,
+           VkFilter              filter) {
++    this->flushDeferredPassForCommand();
++
+     this->endCurrentPass(true);
+ 
+     auto mapping = util::resolveSrcComponentMapping(
+@@ -230,6 +256,8 @@ namespace dxvk {
+           VkDeviceSize          offset,
+           VkDeviceSize          length,
+           uint32_t              value) {
++    this->flushDeferredPassForCommand();
++
+     DxvkResourceAccess access(*buffer, offset, length,
+       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+ 
+@@ -264,6 +292,8 @@ namespace dxvk {
+           VkDeviceSize          offset,
+           VkDeviceSize          length,
+           VkClearColorValue     value) {
++    this->flushDeferredPassForCommand();
++
+     DxvkResourceAccess access(*bufferView, offset, length,
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+ 
+@@ -325,6 +355,11 @@ namespace dxvk {
+           VkImageAspectFlags    clearAspects,
+           VkClearValue          clearValue,
+           VkImageAspectFlags    discardAspects) {
++    // A clear writes the image: the deferred pass runs first if it
++    // accesses it
++    if (unlikely(m_merge.active) && mergeTouches(attachment.view->image(), true))
++      this->flushDeferredPassForCommand();
++
+     // Make sure the color components are ordered correctly
+     if (clearAspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+       clearValue.color = util::swizzleClearColor(clearValue.color,
+@@ -353,7 +388,10 @@ namespace dxvk {
+       // 3) The clear gets executed separately, in which case updateRenderTargets
+       //    will indirectly emit barriers for the given render target.
+       // If there is overlap, we need to explicitly transition affected attachments.
++      // The clear itself is deferred, so the pass ends as at a target change.
++      m_merge.boundary = true;
+       this->endCurrentPass(true);
++      m_merge.boundary = false;
+     } else if (!m_state.om.framebufferInfo.isWritable(attachmentIndex, clearAspects)) {
+       // We cannot inline clears if the clear aspects are not writable. End the
+       // render pass on the next draw to ensure that the image gets cleared.
+@@ -392,6 +430,8 @@ namespace dxvk {
+           VkExtent3D            extent,
+           VkImageAspectFlags    aspect,
+           VkClearValue          value) {
++    this->flushDeferredPassForCommand();
++
+     const VkImageUsageFlags viewUsage = imageView->info().usage;
+ 
+     if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+@@ -419,6 +459,8 @@ namespace dxvk {
+     const Rc<DxvkBuffer>&       srcBuffer,
+           VkDeviceSize          srcOffset,
+           VkDeviceSize          numBytes) {
++    this->flushDeferredPassForCommand();
++
+     small_vector<DxvkResourceAccess, 2u> accessBatch;
+     accessBatch.emplace_back(*dstBuffer, dstOffset, numBytes, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+     accessBatch.emplace_back(*srcBuffer, srcOffset, numBytes, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+@@ -457,6 +499,8 @@ namespace dxvk {
+           VkDeviceSize          dstOffset,
+           VkDeviceSize          srcOffset,
+           VkDeviceSize          numBytes) {
++    this->flushDeferredPassForCommand();
++
+     VkDeviceSize loOvl = std::max(dstOffset, srcOffset);
+     VkDeviceSize hiOvl = std::min(dstOffset, srcOffset) + numBytes;
+ 
+@@ -493,6 +537,8 @@ namespace dxvk {
+           VkDeviceSize          rowAlignment,
+           VkDeviceSize          sliceAlignment,
+           VkFormat              srcFormat) {
++    this->flushDeferredPassForCommand();
++
+     bool useFb = !formatsAreBufferCopyCompatible(dstImage->info().format, srcFormat)
+               || dstImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT;
+ 
+@@ -515,6 +561,8 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    this->flushDeferredPassForCommand();
++
+     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource)
+      || this->copyImageInline(*dstImage, dstSubresource, dstOffset, *srcImage, srcSubresource, srcOffset, extent))
+       return;
+@@ -551,6 +599,8 @@ namespace dxvk {
+           VkOffset3D            dstOffset,
+           VkOffset3D            srcOffset,
+           VkExtent3D            extent) {
++    this->flushDeferredPassForCommand();
++
+     VkOffset3D loOvl = {
+       std::max(dstOffset.x, srcOffset.x),
+       std::max(dstOffset.y, srcOffset.y),
+@@ -622,6 +672,8 @@ namespace dxvk {
+           VkImageSubresourceLayers srcSubresource,
+           VkOffset3D            srcOffset,
+           VkExtent3D            srcExtent) {
++    this->flushDeferredPassForCommand();
++
+     bool useFb = !formatsAreBufferCopyCompatible(srcImage->info().format, dstFormat);
+ 
+     if (useFb) {
+@@ -646,6 +698,8 @@ namespace dxvk {
+           VkExtent3D            srcSize,
+           VkExtent3D            extent,
+           VkDeviceSize          elementSize) {
++    this->flushDeferredPassForCommand();
++
+     this->endCurrentPass(true);
+     this->invalidateState();
+ 
+@@ -780,6 +834,8 @@ namespace dxvk {
+     const Rc<DxvkPagedResource>& srcResource,
+           uint32_t              pageCount,
+     const uint32_t*             pages) {
++    this->flushDeferredPassForCommand();
++
+     this->copySparsePages<true>(
+       srcResource, pageCount, pages,
+       dstBuffer, dstOffset);
+@@ -792,6 +848,8 @@ namespace dxvk {
+     const uint32_t*             pages,
+     const Rc<DxvkBuffer>&       srcBuffer,
+           VkDeviceSize          srcOffset) {
++    this->flushDeferredPassForCommand();
++
+     this->copySparsePages<false>(
+       dstResource, pageCount, pages,
+       srcBuffer, srcOffset);
+@@ -805,6 +863,9 @@ namespace dxvk {
+     if (!(imageUsage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+       return;
+ 
++    if (unlikely(m_merge.active) && mergeTouches(image.ptr(), true))
++      this->flushDeferredPassForCommand();
++
+     // Perform store op optimization on bound render targets
+     VkImageSubresourceRange subresource = { };
+     subresource.aspectMask = image->formatInfo()->aspectMask;
+@@ -822,6 +883,8 @@ namespace dxvk {
+           uint32_t x,
+           uint32_t y,
+           uint32_t z) {
++    this->flushDeferredPassForCommand();
++
+     if (this->commitComputeState<false>()) {
+       m_queryManager.beginQueries(m_cmd,
+         VK_QUERY_TYPE_PIPELINE_STATISTICS);
+@@ -837,6 +900,8 @@ namespace dxvk {
+   
+   void DxvkContext::dispatchIndirect(
+           VkDeviceSize      offset) {
++    this->flushDeferredPassForCommand();
++
+     auto argInfo = m_state.id.argBuffer.getSliceInfo();
+ 
+     if (unlikely(offset + sizeof(VkDispatchIndirectCommand) > argInfo.size))
+@@ -932,6 +997,8 @@ namespace dxvk {
+ 
+   void DxvkContext::initBuffer(
+     const Rc<DxvkBuffer>&           buffer) {
++    this->flushDeferredPassForCommand();
++
+     auto dstSlice = buffer->getSliceInfo();
+ 
+     // If the buffer is suballocated, clear the entire allocated
+@@ -989,6 +1056,8 @@ namespace dxvk {
+   void DxvkContext::initImage(
+     const Rc<DxvkImage>&            image,
+           VkImageLayout             initialLayout) {
++    this->flushDeferredPassForCommand();
++
+     VkImageSubresourceRange subresources = image->getAvailableSubresources();
+ 
+     if (initialLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+@@ -1107,6 +1176,8 @@ namespace dxvk {
+   
+   void DxvkContext::initSparseImage(
+     const Rc<DxvkImage>&            image) {
++    this->flushDeferredPassForCommand();
++
+     auto vk = m_device->vkd();
+ 
+     // Query sparse memory requirements
+@@ -1160,6 +1231,8 @@ namespace dxvk {
+           VkAccessFlags             srcAccess,
+           VkPipelineStageFlags      dstStages,
+           VkAccessFlags             dstAccess) {
++    this->flushDeferredPassForCommand();
++
+     // Emit barrier early so we can fold this into
+     // the spill render pass barrier if possible
+     if (srcStages | dstStages) {
+@@ -1180,6 +1253,8 @@ namespace dxvk {
+   void DxvkContext::acquireExternalResource(
+       const Rc<DxvkPagedResource>&    resource,
+             VkImageLayout             layout) {
++    this->flushDeferredPassForCommand();
++
+     DxvkResourceAccess access;
+     access.stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+     access.access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+@@ -1223,6 +1298,8 @@ namespace dxvk {
+   void DxvkContext::releaseExternalResource(
+     const Rc<DxvkPagedResource>&    resource,
+           VkImageLayout             layout) {
++    this->flushDeferredPassForCommand();
++
+     endCurrentPass(true);
+ 
+     DxvkResourceAccess access;
+@@ -1248,6 +1325,8 @@ namespace dxvk {
+   void DxvkContext::generateMipmaps(
+     const Rc<DxvkImageView>&        imageView,
+           VkFilter                  filter) {
++    this->flushDeferredPassForCommand();
++
+     if (imageView->info().mipCount <= 1)
+       return;
+     
+@@ -1360,6 +1439,8 @@ namespace dxvk {
+     const Rc<DxvkImage>&            image,
+           Rc<DxvkResourceAllocation>&& slice,
+           VkImageLayout             layout) {
++    this->flushDeferredPassForCommand();
++
+     invalidateImageWithUsage(image, std::move(slice), DxvkImageUsageInfo(), layout);
+   }
+ 
+@@ -1369,6 +1450,8 @@ namespace dxvk {
+           Rc<DxvkResourceAllocation>&& slice,
+     const DxvkImageUsageInfo&       usageInfo,
+           VkImageLayout             layout) {
++    this->flushDeferredPassForCommand();
++
+     VkImageUsageFlags usage = image->info().usage;
+ 
+     // Invalidate active image descriptors
+@@ -1440,6 +1523,8 @@ namespace dxvk {
+   bool DxvkContext::ensureImageCompatibility(
+     const Rc<DxvkImage>&            image,
+     const DxvkImageUsageInfo&       usageInfo) {
++    this->flushDeferredPassForCommand();
++
+     // Check whether image usage, flags and view formats are supported.
+     // If any of these are false, we need to create a new image.
+     bool isUsageAndFormatCompatible = (image->info().usage & usageInfo.usage) == usageInfo.usage
+@@ -1827,6 +1912,8 @@ namespace dxvk {
+           VkFormat                  format,
+           VkResolveModeFlagBits     mode,
+           VkResolveModeFlagBits     stencilMode) {
++    this->flushDeferredPassForCommand();
++
+     auto formatInfo = lookupFormatInfo(format);
+ 
+     // Normalize resolve modes to available subresources
+@@ -1931,6 +2018,8 @@ namespace dxvk {
+     const VkImageSubresourceRange&  dstSubresources,
+           VkImageLayout             srcLayout,
+           VkImageLayout             dstLayout) {
++    this->flushDeferredPassForCommand();
++
+     this->endCurrentPass(false);
+ 
+     if (srcLayout != dstLayout) {
+@@ -2690,6 +2779,8 @@ namespace dxvk {
+           VkDeviceSize              offset,
+           VkDeviceSize              size,
+     const void*                     data) {
++    this->flushDeferredPassForCommand();
++
+     DxvkResourceAccess access(*buffer, offset, size,
+       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+ 
+@@ -2716,6 +2807,8 @@ namespace dxvk {
+     const Rc<DxvkBuffer>&           source,
+           VkDeviceSize              sourceOffset,
+           VkDeviceSize              size) {
++    this->flushDeferredPassForCommand();
++
+     auto bufferSlice = buffer->getSliceInfo(bufferOffset, size);
+     auto sourceSlice = source->getSliceInfo(sourceOffset, size);
+ 
+@@ -2745,6 +2838,8 @@ namespace dxvk {
+           VkDeviceSize              sourceOffset,
+           VkDeviceSize              subresourceAlignment,
+           VkFormat                  format) {
++    this->flushDeferredPassForCommand();
++
+     // Always use framebuffer path for depth-stencil images since we know
+     // they are writeable and can't use Vulkan transfer queues. Stencil
+     // data is interleaved and needs to be decoded manually anyway.
+@@ -3019,6 +3114,8 @@ namespace dxvk {
+   void DxvkContext::updatePageTable(
+     const DxvkSparseBindInfo&   bindInfo,
+           DxvkSparseBindFlags   flags) {
++    this->flushDeferredPassForCommand();
++
+     // Split command buffers here so that we execute
+     // the sparse binding operation at the right time
+     if (!flags.test(DxvkSparseBindFlag::SkipSynchronization))
+@@ -3108,6 +3205,8 @@ namespace dxvk {
+ 
+ 
+   void DxvkContext::signalGpuEvent(const Rc<DxvkEvent>& event) {
++    this->flushDeferredPassForCommand();
++
+     this->endCurrentPass(true);
+     
+     Rc<DxvkGpuEvent> gpuEvent = m_common->eventPool().allocEvent();
+@@ -3132,6 +3231,8 @@ namespace dxvk {
+     const VkCuLaunchInfoNVX& nvxLaunchInfo,
+     const std::vector<std::pair<Rc<DxvkBuffer>, DxvkAccessFlags>>& buffers,
+     const std::vector<std::pair<Rc<DxvkImage>,  DxvkAccessFlags>>& images) {
++    this->flushDeferredPassForCommand();
++
+     // The resources in the std::vectors above are called-out
+     // explicitly in the API for barrier and tracking purposes
+     // since they're being used bindlessly.
+@@ -3168,21 +3269,29 @@ namespace dxvk {
+   
+   
+   void DxvkContext::writeTimestamp(const Rc<DxvkQuery>& query) {
++    this->flushDeferredPassForCommand();
++
+     m_queryManager.writeTimestamp(m_cmd, query);
+   }
+ 
+ 
+   void DxvkContext::signal(const Rc<sync::Signal>& signal, uint64_t value) {
++    this->flushDeferredPassForCommand();
++
+     m_cmd->queueSignal(signal, value);
+   }
+ 
+ 
+   void DxvkContext::waitFence(const Rc<DxvkFence>& fence, uint64_t value) {
++    this->flushDeferredPassForCommand();
++
+     m_cmd->waitFence(fence, value);
+   }
+ 
+ 
+   void DxvkContext::signalFence(const Rc<DxvkFence>& fence, uint64_t value) {
++    this->flushDeferredPassForCommand();
++
+     m_cmd->signalFence(fence, value);
+   }
+ 
+@@ -6154,6 +6263,32 @@ namespace dxvk {
+       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
+         beginRenderPassDebugRegion();
+ 
++      if (unlikely(m_merge.enabled)) {
++        const auto& attachments = m_state.om.framebufferInfo.attachments();
++
++        // A pass on the waiting pass's attachments that loads them all
++        // continues it; one that clears them runs it first
++        m_merge.join = false;
++
++        if (m_merge.active) {
++          if (attachments == m_merge.pass.attachments) {
++            if (mergeCanJoin())
++              m_merge.join = true;
++            else
++              this->flushDeferredPass(DxvkMergeFlush::Ops);
++          } else if (++m_merge.pass.passesBetween > MaxMergePassesBetween) {
++            this->flushDeferredPass(DxvkMergeFlush::Limit);
++          }
++        }
++
++        mergeNotePass(attachments);
++
++        m_merge.collect = m_merge.join || mergeIsCandidate(attachments);
++        m_merge.overflow = false;
++        m_merge.passDraws = 0u;
++        m_merge.passReads.clear();
++      }
++
+       this->renderPassBindFramebuffer(
+         m_state.om.framebufferInfo,
+         m_state.om.renderPassOps);
+@@ -6172,8 +6307,25 @@ namespace dxvk {
+   
+   
+   void DxvkContext::endRenderPass(bool suspend) {
++    // A pass that ends at a render target change may wait for a later pass
++    // with its attachments. A barrier between draws keeps a waiting pass
++    // waiting, and lets no pass that ends at it wait. Anything else runs a
++    // waiting pass first, or right after the pass that ends here, which
++    // touched nothing the waiting pass accesses (mergeDrawConflicts).
++    bool boundary = suspend && m_merge.boundary;
++    bool keep = boundary || (suspend && m_merge.barrier);
++
++    if (unlikely(m_merge.active) && keep && !boundary)
++      m_merge.kept += 1u;
++
++    if (unlikely(m_merge.active) && !keep
++     && !m_flags.test(DxvkContextFlag::GpRenderPassActive))
++      this->flushDeferredPass(std::exchange(m_merge.reason, DxvkMergeFlush::Command));
++
+     if (m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
+       bool unsynchronized = m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized);
++      bool defer = m_merge.collect && boundary && mergeCanDefer();
++      m_merge.collect = false;
+ 
+       if (unsynchronized) {
+         // Do not allow any graphics shader hazards across render passes
+@@ -6193,7 +6345,14 @@ namespace dxvk {
+       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
+         popDebugRegion(util::DxvkDebugLabelType::InternalBarrierControl);
+ 
+-      this->renderPassUnbindFramebuffer();
++      bool deferred = this->renderPassUnbindFramebuffer(defer);
++
++      if (deferred) {
++        // The barrier for reads not tracked in the pass waits with it
++        m_merge.pass.barrierSrc.stages |= m_renderPassBarrierSrc.stages;
++        m_merge.pass.barrierSrc.access |= m_renderPassBarrierSrc.access;
++        m_renderPassBarrierSrc = DxvkGlobalPipelineBarrier();
++      }
+ 
+       if (suspend)
+         m_flags.set(DxvkContextFlag::GpRenderPassSuspended);
+@@ -6222,6 +6381,9 @@ namespace dxvk {
+         popDebugRegion(util::DxvkDebugLabelType::InternalRenderPass);
+ 
+       releaseShadowAttachments();
++
++      if (unlikely(m_merge.active) && !keep)
++        this->flushDeferredPass(std::exchange(m_merge.reason, DxvkMergeFlush::Command));
+     } else if (!suspend) {
+       // We may be ending a previously suspended render pass
+       m_flags.clr(DxvkContextFlag::GpRenderPassSuspended);
+@@ -6564,7 +6726,8 @@ namespace dxvk {
+   }
+   
+   
+-  void DxvkContext::renderPassUnbindFramebuffer() {
++  bool DxvkContext::renderPassUnbindFramebuffer(
++          bool                  defer) {
+     if (m_flags.test(DxvkContextFlag::GpRenderPassSecondaryCmd)) {
+       m_flags.clr(DxvkContextFlag::GpRenderPassSecondaryCmd);
+       VkCommandBuffer cmdBuffer = m_cmd->endSecondaryCommandBuffer();
+@@ -6578,6 +6741,35 @@ namespace dxvk {
+       // to set up the final load and store ops for the pass
+       finalizeLoadStoreOps();
+ 
++      if (unlikely(m_merge.enabled)) {
++        // Only plain attachments wait: no resolve, no attachment
++        // info that points at state of the context but its flags
++        const auto& ri = m_state.om.renderingInfo;
++        bool plain = !ri.depth.pNext && !ri.stencil.pNext
++          && !ri.depth.resolveMode && !ri.stencil.resolveMode;
++
++        for (uint32_t i = 0; i < ri.rendering.colorAttachmentCount; i++) {
++          plain = plain && !ri.color[i].resolveMode
++            && (!ri.color[i].pNext || (ri.color[i].pNext == &ri.colorAttachmentFlags[i]
++                                    && !ri.colorAttachmentFlags[i].pNext));
++        }
++
++        if (defer && plain) {
++          mergeDeferPass(cmdBuffer);
++          m_merge.join = false;
++          return true;
++        }
++
++        if (m_merge.join) {
++          m_merge.join = false;
++          mergeEmitPass(cmdBuffer);
++
++          m_cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
++          releaseRenderTargets();
++          return false;
++        }
++      }
++
+       auto& renderingInfo = m_state.om.renderingInfo.rendering;
+       m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
+       m_cmd->cmdExecuteCommands(1, &cmdBuffer);
+@@ -6588,9 +6780,500 @@ namespace dxvk {
+ 
+     // Emit render target barriers
+     releaseRenderTargets();
++    return false;
+   }
+   
+   
++  std::array<const void*, MaxNumRenderTargets + 1u> DxvkContext::mergeKey(
++    const DxvkRenderTargets&    attachments) {
++    std::array<const void*, MaxNumRenderTargets + 1u> key = { };
++    key[0] = attachments.depth.view.ptr();
++
++    for (uint32_t i = 0; i < MaxNumRenderTargets; i++)
++      key[i + 1u] = attachments.color[i].view.ptr();
++
++    return key;
++  }
++
++
++  bool DxvkContext::mergeIsCandidate(
++    const DxvkRenderTargets&    attachments) const {
++    auto key = mergeKey(attachments);
++
++    for (const auto& e : m_merge.candidates) {
++      if (e == key)
++        return true;
++    }
++
++    return false;
++  }
++
++
++  void DxvkContext::mergeNotePass(
++    const DxvkRenderTargets&    attachments) {
++    constexpr uint32_t RecentCount = uint32_t(std::tuple_size_v<decltype(m_merge.recent)>);
++    constexpr uint32_t CandidateCount = uint32_t(std::tuple_size_v<decltype(m_merge.candidates)>);
++
++    auto key = mergeKey(attachments);
++
++    bool empty = true;
++
++    for (auto p : key)
++      empty = empty && !p;
++
++    if (empty)
++      return;
++
++    // A render target set bound again in this frame after other passes:
++    // its passes wait for the later ones from now on
++    uint32_t count = std::min(m_merge.recentCount, RecentCount);
++
++    for (uint32_t k = 1u; k < count; k++) {
++      if (m_merge.recent[(m_merge.recentCount - 1u - k) % RecentCount] != key)
++        continue;
++
++      if (!mergeIsCandidate(attachments)) {
++        m_merge.candidates[m_merge.candidateNext] = key;
++        m_merge.candidateNext = (m_merge.candidateNext + 1u) % CandidateCount;
++      }
++
++      break;
++    }
++
++    m_merge.recent[m_merge.recentCount % RecentCount] = key;
++    m_merge.recentCount += 1u;
++  }
++
++
++  bool DxvkContext::mergeIsDeferredImage(
++    const DxvkImage&            image) const {
++    for (auto e : m_merge.pass.images) {
++      if (e == &image)
++        return true;
++    }
++
++    return false;
++  }
++
++
++  bool DxvkContext::mergeTouches(
++    const void*                 resource,
++          bool                  write) const {
++    if (!resource)
++      return false;
++
++    // Any access to its attachments: a read sees stale data and a write
++    // is overwritten; a write to what its draws read changes their input
++    for (auto e : m_merge.pass.images) {
++      if (e == resource)
++        return true;
++    }
++
++    return write && std::binary_search(
++      m_merge.pass.reads.begin(), m_merge.pass.reads.end(), resource);
++  }
++
++
++  bool DxvkContext::mergeDrawConflicts() {
++    const auto& attachments = m_state.om.framebufferInfo.attachments();
++
++    // The draw's attachments, unless they are the waiting pass's own
++    if (attachments != m_merge.pass.attachments) {
++      if (attachments.depth.view && mergeTouches(attachments.depth.view->image(), true))
++        return true;
++
++      for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
++        if (attachments.color[i].view && mergeTouches(attachments.color[i].view->image(), true))
++          return true;
++      }
++    }
++
++    // Transform feedback writes buffers not tracked here
++    if (!m_state.gp.pipeline || m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback))
++      return true;
++
++    const DxvkPipelineBindings* layout = m_state.gp.pipeline->getLayout();
++
++    auto resourceOf = [this] (const DxvkShaderDescriptor& binding) -> const void* {
++      if (binding.isUniformBuffer()) {
++        const auto& slice = m_uniformBuffers[binding.getResourceIndex()];
++        return slice.length() ? slice.buffer().ptr() : nullptr;
++      }
++
++      const auto& slot = m_resources[binding.getResourceIndex()];
++
++      switch (binding.getDescriptorType()) {
++        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
++        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
++          return slot.imageView ? static_cast<const void*>(slot.imageView->image()) : nullptr;
++
++        default:
++          return slot.bufferView ? static_cast<const void*>(slot.bufferView->buffer()) : nullptr;
++      }
++    };
++
++    for (auto stageIndex : bit::BitMask(uint32_t(layout->getNonemptyStageMask() & VK_SHADER_STAGE_ALL_GRAPHICS))) {
++      auto range = layout->getReadOnlyResourcesForStage(VkShaderStageFlagBits(1u << stageIndex));
++
++      for (uint32_t j = 0; j < range.bindingCount; j++) {
++        if (mergeTouches(resourceOf(range.bindings[j]), false))
++          return true;
++      }
++    }
++
++    { auto range = layout->getReadWriteResources();
++
++      for (uint32_t j = 0; j < range.bindingCount; j++) {
++        if (mergeTouches(resourceOf(range.bindings[j]), true))
++          return true;
++      }
++    }
++
++    for (uint32_t i = 0; i < m_state.gp.state.il.bindingCount(); i++) {
++      const auto& vbo = m_state.vi.vertexBuffers[m_state.gp.state.ilBindings[i].binding()];
++
++      if (vbo.length() && mergeTouches(vbo.buffer().ptr(), false))
++        return true;
++    }
++
++    if (m_state.vi.indexBuffer.length() && mergeTouches(m_state.vi.indexBuffer.buffer().ptr(), false))
++      return true;
++
++    if (m_state.id.argBuffer.length() && mergeTouches(m_state.id.argBuffer.buffer().ptr(), false))
++      return true;
++
++    if (m_state.id.cntBuffer.length() && mergeTouches(m_state.id.cntBuffer.buffer().ptr(), false))
++      return true;
++
++    return false;
++  }
++
++
++  bool DxvkContext::mergeCanDefer() const {
++    // Called before the ending pass's flags are reset
++    if (!m_flags.test(DxvkContextFlag::GpRenderPassSecondaryCmd)
++     || m_flags.any(DxvkContextFlag::GpRenderPassUnsynchronized,
++                    DxvkContextFlag::GpRenderPassSideEffects,
++                    DxvkContextFlag::GpXfbActive))
++      return false;
++
++    // One waiting pass at a time, which the ending pass may continue
++    if (m_merge.active && !m_merge.join)
++      return false;
++
++    if (m_merge.overflow || m_merge.passReads.size() > MaxMergeReads)
++      return false;
++
++    // Scoped queries count the pass where it was recorded
++    if (m_queryManager.hasEnabledQueries())
++      return false;
++
++    if (!m_deferredClears.empty() || m_implicitResolves.hasPendingResolves()
++     || m_state.om.renderLayered)
++      return false;
++
++    const auto& fb = m_state.om.framebufferInfo;
++
++    if (fb.size().layers != 1u || fb.getSampleCount() != VK_SAMPLE_COUNT_1_BIT)
++      return false;
++
++    for (uint32_t i = 0; i < fb.numAttachments(); i++) {
++      const auto& attachment = fb.getAttachment(i);
++      const DxvkImage* image = attachment.view->image();
++
++      if (attachment.shadow || image->info().shared
++       || (image->info().usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
++        return false;
++
++      // Its draws read none of its attachments
++      for (auto r : m_merge.passReads) {
++        if (r == image)
++          return false;
++      }
++    }
++
++    return true;
++  }
++
++
++  bool DxvkContext::mergeCanJoin() const {
++    if (m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized))
++      return false;
++
++    const auto& attachments = m_state.om.framebufferInfo.attachments();
++    const auto& ops = m_state.om.renderPassOps;
++
++    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
++      if (attachments.color[i].view && ops.colorOps[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD)
++        return false;
++    }
++
++    if (attachments.depth.view) {
++      VkImageAspectFlags aspects = attachments.depth.view->info().aspects;
++
++      if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && ops.depthOps.loadOpD != VK_ATTACHMENT_LOAD_OP_LOAD)
++        return false;
++
++      if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && ops.depthOps.loadOpS != VK_ATTACHMENT_LOAD_OP_LOAD)
++        return false;
++    }
++
++    return true;
++  }
++
++
++  static void mergeAttachmentOps(
++          VkRenderingAttachmentInfo&  first,
++    const VkRenderingAttachmentInfo&  next) {
++    // The merged pass loads as its first pass that accesses the attachment,
++    // and stores what any of them wrote unless the last one discards it
++    if (first.loadOp == VK_ATTACHMENT_LOAD_OP_NONE) {
++      first.loadOp = next.loadOp;
++      first.clearValue = next.clearValue;
++    }
++
++    if (!(next.storeOp == VK_ATTACHMENT_STORE_OP_NONE && first.storeOp == VK_ATTACHMENT_STORE_OP_STORE))
++      first.storeOp = next.storeOp;
++  }
++
++
++  static void mergeRenderingOps(
++          DxvkRenderingInfo&          first,
++    const DxvkRenderingInfo&          next) {
++    for (uint32_t i = 0; i < next.rendering.colorAttachmentCount; i++)
++      mergeAttachmentOps(first.color[i], next.color[i]);
++
++    if (next.rendering.pDepthAttachment)
++      mergeAttachmentOps(first.depth, next.depth);
++
++    if (next.rendering.pStencilAttachment)
++      mergeAttachmentOps(first.stencil, next.stencil);
++
++    VkRect2D& a = first.rendering.renderArea;
++    const VkRect2D& b = next.rendering.renderArea;
++
++    int32_t x1 = std::max(a.offset.x + int32_t(a.extent.width), b.offset.x + int32_t(b.extent.width));
++    int32_t y1 = std::max(a.offset.y + int32_t(a.extent.height), b.offset.y + int32_t(b.extent.height));
++
++    a.offset.x = std::min(a.offset.x, b.offset.x);
++    a.offset.y = std::min(a.offset.y, b.offset.y);
++    a.extent.width = uint32_t(x1 - a.offset.x);
++    a.extent.height = uint32_t(y1 - a.offset.y);
++
++    first.rendering.layerCount = std::max(first.rendering.layerCount, next.rendering.layerCount);
++  }
++
++
++  void DxvkContext::mergeDeferPass(
++          VkCommandBuffer       cmdBuffer) {
++    auto& g = m_merge.pass;
++    const auto& ri = m_state.om.renderingInfo;
++
++    if (!m_merge.active) {
++      g.attachments = m_state.om.framebufferInfo.attachments();
++      g.renderingInfo = ri;
++      g.hasDepth = ri.rendering.pDepthAttachment != nullptr;
++      g.hasStencil = ri.rendering.pStencilAttachment != nullptr;
++
++      // The copy points at itself, not at the context's state
++      g.renderingInfo.rendering.pColorAttachments = ri.rendering.colorAttachmentCount ? g.renderingInfo.color.data() : nullptr;
++      g.renderingInfo.rendering.pDepthAttachment = g.hasDepth ? &g.renderingInfo.depth : nullptr;
++      g.renderingInfo.rendering.pStencilAttachment = g.hasStencil ? &g.renderingInfo.stencil : nullptr;
++
++      for (uint32_t i = 0; i < ri.rendering.colorAttachmentCount; i++) {
++        if (ri.color[i].pNext)
++          g.renderingInfo.color[i].pNext = &g.renderingInfo.colorAttachmentFlags[i];
++      }
++
++      g.images.clear();
++
++      const auto& fb = m_state.om.framebufferInfo;
++
++      for (uint32_t i = 0; i < fb.numAttachments(); i++)
++        g.images.push_back(fb.getAttachment(i).view->image());
++
++      g.rtAccess = m_rtAccess;
++      g.cmdBuffers.clear();
++      g.draws.clear();
++      g.reads.clear();
++      g.barrierSrc = DxvkGlobalPipelineBarrier();
++      m_merge.active = true;
++    } else {
++      // The pass continues the waiting one on the same attachments
++      mergeRenderingOps(g.renderingInfo, ri);
++    }
++
++    g.reads.insert(g.reads.end(), m_merge.passReads.begin(), m_merge.passReads.end());
++    std::sort(g.reads.begin(), g.reads.end());
++    g.reads.erase(std::unique(g.reads.begin(), g.reads.end()), g.reads.end());
++
++    g.cmdBuffers.push_back(cmdBuffer);
++    g.draws.push_back(m_merge.passDraws);
++    g.passesBetween = 0u;
++    g.drawsBetween = 0u;
++
++    // Its attachments are released when it runs
++    m_rtAccess.clear();
++  }
++
++
++  void DxvkContext::mergeEmitPass(
++          VkCommandBuffer       cmdBuffer) {
++    auto& g = m_merge.pass;
++    auto& ri = m_state.om.renderingInfo;
++
++    // One rendering instance at the last pass's place: the waiting passes'
++    // load ops, every pass's stores, the union of their render areas
++    DxvkRenderingInfo merged = g.renderingInfo;
++    mergeRenderingOps(merged, ri);
++
++    for (uint32_t i = 0; i < ri.rendering.colorAttachmentCount; i++) {
++      ri.color[i].loadOp = merged.color[i].loadOp;
++      ri.color[i].clearValue = merged.color[i].clearValue;
++      ri.color[i].storeOp = merged.color[i].storeOp;
++    }
++
++    if (ri.rendering.pDepthAttachment) {
++      ri.depth.loadOp = merged.depth.loadOp;
++      ri.depth.clearValue = merged.depth.clearValue;
++      ri.depth.storeOp = merged.depth.storeOp;
++    }
++
++    if (ri.rendering.pStencilAttachment) {
++      ri.stencil.loadOp = merged.stencil.loadOp;
++      ri.stencil.clearValue = merged.stencil.clearValue;
++      ri.stencil.storeOp = merged.stencil.storeOp;
++    }
++
++    ri.rendering.renderArea = merged.rendering.renderArea;
++    ri.rendering.layerCount = merged.rendering.layerCount;
++
++    g.cmdBuffers.push_back(cmdBuffer);
++    g.draws.push_back(m_merge.passDraws);
++
++    m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &ri.rendering);
++    m_cmd->cmdExecuteCommands(uint32_t(g.cmdBuffers.size()), g.cmdBuffers.data());
++
++    m_renderPassBarrierSrc.stages |= g.barrierSrc.stages;
++    m_renderPassBarrierSrc.access |= g.barrierSrc.access;
++
++    mergeCount();
++
++    m_merge.active = false;
++    g.attachments = DxvkRenderTargets();
++    g.cmdBuffers.clear();
++    g.reads.clear();
++    g.images.clear();
++    g.rtAccess.clear();
++  }
++
++
++  void DxvkContext::flushDeferredPass(
++          DxvkMergeFlush        reason) {
++    if (!m_merge.active)
++      return;
++
++    auto& g = m_merge.pass;
++    m_merge.active = false;
++
++    m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &g.renderingInfo.rendering);
++    m_cmd->cmdExecuteCommands(uint32_t(g.cmdBuffers.size()), g.cmdBuffers.data());
++    m_cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
++
++    releaseResources(DxvkCmdBuffer::ExecBuffer, g.rtAccess.size(), g.rtAccess.data());
++
++    if (g.barrierSrc.stages) {
++      accessMemory(DxvkCmdBuffer::ExecBuffer,
++        g.barrierSrc.stages, g.barrierSrc.access,
++        m_renderPassBarrierDst.stages, m_renderPassBarrierDst.access);
++    }
++
++    flushBarriers();
++
++    m_merge.flushes[uint32_t(reason)] += 1u;
++
++    if (g.cmdBuffers.size() > 1u)
++      mergeCount();
++    else
++      m_merge.alone += 1u;
++
++    g.attachments = DxvkRenderTargets();
++    g.cmdBuffers.clear();
++    g.reads.clear();
++    g.images.clear();
++    g.rtAccess.clear();
++  }
++
++
++  void DxvkContext::mergeCompactReads() {
++    auto& r = m_merge.passReads;
++
++    std::sort(r.begin(), r.end());
++    r.erase(std::unique(r.begin(), r.end()), r.end());
++
++    // A pass that reads this much does not wait
++    if (r.size() > MaxMergeReads / 2u) {
++      m_merge.overflow = true;
++      m_merge.collect = false;
++      r.clear();
++    }
++  }
++
++
++  void DxvkContext::mergeCount() {
++    const auto& g = m_merge.pass;
++    uint32_t count = uint32_t(g.cmdBuffers.size());
++
++    // The first merge of each number of passes, named by its attachments
++    // and each pass's draws
++    uint32_t bit = 1u << std::min(count, 31u);
++
++    if (unlikely(!(m_merge.logged & bit))) {
++      m_merge.logged |= bit;
++
++      std::string what;
++
++      for (auto image : g.images) {
++        what += str::format(what.empty() ? "" : ", ", image->info().format, " ",
++          image->info().extent.width, "x", image->info().extent.height);
++      }
++
++      what += "; draws";
++
++      for (auto n : g.draws)
++        what += str::format(" ", n);
++
++      Logger::debug(str::format("Render pass merging: ",
++        m_merge.instances ? "first merge of " : "first merge, ", count,
++        m_merge.instances ? " passes (" : " passes in one (", what,
++        "), frame ", m_merge.frames));
++    }
++
++    m_merge.instances += 1u;
++    m_merge.merged += count - 1u;
++  }
++
++
++  void DxvkContext::mergeLogFrame() {
++    m_merge.recentCount = 0u;
++    m_merge.frames += 1u;
++
++    if (m_merge.frames % 600u)
++      return;
++
++    const auto& f = m_merge.flushes;
++
++    Logger::debug(str::format("Render pass merging: ", m_merge.frames, " frames, ",
++      m_merge.merged, " passes merged into ", m_merge.instances, " others, ",
++      m_merge.alone, " waited alone; waiting passes run at a command ",
++      f[uint32_t(DxvkMergeFlush::Command)], ", a conflict ",
++      f[uint32_t(DxvkMergeFlush::Conflict)], ", a pass that clears ",
++      f[uint32_t(DxvkMergeFlush::Ops)], ", the limit ",
++      f[uint32_t(DxvkMergeFlush::Limit)], "; kept past ", m_merge.kept, " barriers"));
++  }
++
++
+   void DxvkContext::resetRenderPassOps(
+     const DxvkRenderTargets&    renderTargets,
+           DxvkRenderPassOps&    renderPassOps) {
+@@ -7133,6 +7816,7 @@ namespace dxvk {
+                     descriptorInfo = view->getDescriptor(binding.getViewType())->legacy;
+ 
+                     m_cmd->track(view->image(), DxvkAccess::Read);
++                    mergeCollectRead(view->image());
+                   } else {
+                     descriptorInfo.image.sampler = VK_NULL_HANDLE;
+                     descriptorInfo.image.imageView = VK_NULL_HANDLE;
+@@ -7404,6 +8088,7 @@ namespace dxvk {
+ 
+                   if (likely(e.descriptors[j] = view->getDescriptor(binding.getViewType()))) {
+                     m_cmd->track(view->image(), DxvkAccess::Read);
++                    mergeCollectRead(view->image());
+                     break;
+                   }
+                 }
+@@ -7634,7 +8319,9 @@ namespace dxvk {
+       // End active render pass and reset load/store ops for the new render targets.
+       DxvkFramebufferInfo fbInfo = makeFramebufferInfo(attachments);
+ 
++      m_merge.boundary = true;
+       this->endCurrentPass(true);
++      m_merge.boundary = false;
+       this->resetRenderPassOps(attachments, m_state.om.renderPassOps);
+ 
+       // Update relevant graphics pipeline state
+@@ -7800,6 +8487,7 @@ namespace dxvk {
+       m_renderPassBarrierSrc.access |= VK_ACCESS_INDEX_READ_BIT;
+ 
+       m_cmd->track(m_state.vi.indexBuffer.buffer(), DxvkAccess::Read);
++      mergeCollectRead(m_state.vi.indexBuffer.buffer().ptr());
+     } else {
+       // Bind null index buffer to read all zeroes, not too useful but well-defined
+       m_cmd->cmdBindIndexBuffer2(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE, m_state.vi.indexType);
+@@ -7846,6 +8534,7 @@ namespace dxvk {
+         }
+ 
+         m_cmd->track(m_state.vi.vertexBuffers[binding].buffer(), DxvkAccess::Read);
++        mergeCollectRead(m_state.vi.vertexBuffers[binding].buffer().ptr());
+       } else {
+         buffers[i] = VK_NULL_HANDLE;
+         offsets[i] = 0;
+@@ -8298,6 +8987,19 @@ namespace dxvk {
+       }
+     }
+ 
++    // A draw that touches what the waiting pass accesses runs after it.
++    // This is checked before the draw records anything.
++    if (unlikely(m_merge.active)) {
++      bool joinTarget = m_state.om.framebufferInfo.attachments() == m_merge.pass.attachments;
++      bool limit = !joinTarget && ++m_merge.pass.drawsBetween > MaxMergeDrawsBetween;
++
++      if (limit || mergeDrawConflicts()) {
++        m_merge.reason = limit ? DxvkMergeFlush::Limit : DxvkMergeFlush::Conflict;
++        this->flushDeferredPassForCommand();
++        m_merge.reason = DxvkMergeFlush::Command;
++      }
++    }
++
+     // Check whether we can actually start the render pass as unsynchronized.
+     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
+       if (renderPassStartUnsynchronized()) {
+@@ -8331,7 +9033,11 @@ namespace dxvk {
+       // flush barriers afterwards. We will have done full resource tracking,
+       // so skipping the global barrier is still fine in that case.
+       if (this->checkGraphicsHazards<Indexed, Indirect>()) {
++        // A waiting pass touches nothing this draw accesses (checked above),
++        // so it keeps waiting past the barrier
++        m_merge.barrier = true;
+         this->endCurrentPass(true);
++        m_merge.barrier = false;
+         this->flushBarriers();
+       }
+ 
+@@ -8420,6 +9126,9 @@ namespace dxvk {
+     if (m_flags.test(DxvkContextFlag::DirtyDrawBuffer) && Indirect)
+       this->trackDrawBuffer();
+ 
++    if (unlikely(m_merge.enabled))
++      m_merge.passDraws += 1u;
++
+     return true;
+   }
+   
+@@ -8728,11 +9437,15 @@ namespace dxvk {
+       m_renderPassBarrierSrc.stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+       m_renderPassBarrierSrc.access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+ 
+-      if (m_state.id.argBuffer.length())
++      if (m_state.id.argBuffer.length()) {
+         m_cmd->track(m_state.id.argBuffer.buffer(), DxvkAccess::Read);
++        mergeCollectRead(m_state.id.argBuffer.buffer().ptr());
++      }
+ 
+-      if (m_state.id.cntBuffer.length())
++      if (m_state.id.cntBuffer.length()) {
+         m_cmd->track(m_state.id.cntBuffer.buffer(), DxvkAccess::Read);
++        mergeCollectRead(m_state.id.cntBuffer.buffer().ptr());
++      }
+     }
+   }
+ 
+@@ -9334,6 +10047,7 @@ namespace dxvk {
+ 
+ 
+   void DxvkContext::endCurrentCommands() {
++    flushDeferredPassForCommand();
+     endCurrentPass(true);
+ 
+     prepareSharedImages();
+@@ -9646,8 +10360,8 @@ namespace dxvk {
+     if (!m_nonDefaultLayoutImages.empty()) {
+       flushBarriers();
+ 
+-      restoreImageLayouts([] (DxvkImage& image) {
+-        return true;
++      restoreImageLayouts([this] (DxvkImage& image) {
++        return !m_merge.active || !mergeIsDeferredImage(image);
+       }, renderPass);
+     }
+   }
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index df247b9..936001f 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -27,6 +27,12 @@ namespace dxvk {
+     constexpr static uint32_t DirectMultiDrawBatchSize = 256u;
+ 
+     constexpr static uint32_t MaxUnsynchronizedDraws = 64u;
++
++    // Render pass merging: how far a pass waits for a later one with its
++    // attachments, and how many resources its draws read at most
++    constexpr static uint32_t MaxMergePassesBetween = 8u;
++    constexpr static uint32_t MaxMergeDrawsBetween = 64u;
++    constexpr static size_t   MaxMergeReads = 4096u;
+   public:
+     
+     DxvkContext(const Rc<DxvkDevice>& device);
+@@ -1381,6 +1387,67 @@ namespace dxvk {
+ 
+     DxvkImplicitResolveTracker  m_implicitResolves;
+ 
++    // Render pass merging (dxvk.mergeRenderPasses, tilers only): a pass that
++    // ends at a render target change may wait for a later pass with the same
++    // attachments and run in one rendering instance with it, at the later
++    // pass's place, as long as nothing recorded in between touches what
++    // either accesses. Its secondary command buffers, final load and store
++    // ops, attachment release and untracked-read barrier wait with it.
++    // A barrier that DXVK's own tracking emits between two draws (a hazard
++    // of the later draw against an earlier pass) ends no waiting pass: the
++    // later draw touches nothing the waiting pass accesses, which is checked
++    // first, so the barrier orders nothing the waiting pass depends on.
++    enum class DxvkMergeFlush : uint32_t {
++      Command,    // any other context command, or a pass ended otherwise
++      Conflict,   // a draw between touches what the deferred pass accesses
++      Ops,        // a pass on its attachments clears or does not load them
++      Limit,      // too many passes or draws in between
++      Count
++    };
++
++    struct DxvkDeferredPass {
++      DxvkRenderTargets     attachments;
++      DxvkRenderingInfo     renderingInfo;
++      bool                  hasDepth = false;
++      bool                  hasStencil = false;
++      small_vector<VkCommandBuffer, 4u> cmdBuffers;
++      small_vector<uint32_t, 4u> draws;
++      small_vector<DxvkResourceAccess, MaxNumRenderTargets + 1u> rtAccess;
++      small_vector<const DxvkImage*, MaxNumRenderTargets + 1u> images;
++      std::vector<const void*> reads;
++      DxvkGlobalPipelineBarrier barrierSrc = { };
++      uint32_t              passesBetween = 0u;
++      uint32_t              drawsBetween = 0u;
++    };
++
++    struct DxvkMergeState {
++      bool                  enabled = false;
++      bool                  boundary = false;
++      bool                  barrier = false;
++      bool                  collect = false;
++      bool                  overflow = false;
++      bool                  join = false;
++      bool                  active = false;
++      DxvkMergeFlush        reason = DxvkMergeFlush::Command;
++      uint32_t              passDraws = 0u;
++      std::vector<const void*> passReads;
++      DxvkDeferredPass      pass;
++      // Render target sets bound again after other passes in a frame: only
++      // their passes wait, so that other passes cost no tracking
++      std::array<std::array<const void*, MaxNumRenderTargets + 1u>, 8u> candidates = { };
++      uint32_t              candidateNext = 0u;
++      std::array<std::array<const void*, MaxNumRenderTargets + 1u>, 16u> recent = { };
++      uint32_t              recentCount = 0u;
++      // Statistics for the log
++      uint64_t              instances = 0u;
++      uint64_t              merged = 0u;
++      uint64_t              alone = 0u;
++      uint64_t              kept = 0u;
++      uint32_t              logged = 0u;
++      std::array<uint64_t, uint32_t(DxvkMergeFlush::Count)> flushes = { };
++      uint64_t              frames = 0u;
++    } m_merge;
++
+     void blitImageFb(
+             Rc<DxvkImageView>     dstView,
+       const VkOffset3D*           dstOffsets,
+@@ -1676,7 +1743,62 @@ namespace dxvk {
+       const DxvkFramebufferInfo&  framebufferInfo,
+             DxvkRenderPassOps&    ops);
+     
+-    void renderPassUnbindFramebuffer();
++    bool renderPassUnbindFramebuffer(
++            bool                  defer);
++
++    static std::array<const void*, MaxNumRenderTargets + 1u> mergeKey(
++      const DxvkRenderTargets&    attachments);
++
++    bool mergeIsCandidate(
++      const DxvkRenderTargets&    attachments) const;
++
++    void mergeNotePass(
++      const DxvkRenderTargets&    attachments);
++
++    force_inline void mergeCollectRead(const void* resource) {
++      if (unlikely(m_merge.collect) && resource) {
++        m_merge.passReads.push_back(resource);
++
++        if (unlikely(m_merge.passReads.size() >= MaxMergeReads))
++          mergeCompactReads();
++      }
++    }
++
++    void mergeCompactReads();
++
++    bool mergeTouches(
++      const void*                 resource,
++            bool                  write) const;
++
++    bool mergeIsDeferredImage(
++      const DxvkImage&            image) const;
++
++    bool mergeDrawConflicts();
++
++    bool mergeCanDefer() const;
++
++    bool mergeCanJoin() const;
++
++    void mergeDeferPass(
++            VkCommandBuffer       cmdBuffer);
++
++    void mergeEmitPass(
++            VkCommandBuffer       cmdBuffer);
++
++    void flushDeferredPass(
++            DxvkMergeFlush        reason);
++
++    force_inline void flushDeferredPassForCommand() {
++      if (unlikely(m_merge.active)) {
++        if (m_flags.test(DxvkContextFlag::GpRenderPassActive))
++          this->endCurrentPass(true);
++        this->flushDeferredPass(m_merge.reason);
++      }
++    }
++
++    void mergeCount();
++
++    void mergeLogFrame();
+     
+     void resetRenderPassOps(
+       const DxvkRenderTargets&    renderTargets,
+@@ -2228,6 +2350,7 @@ namespace dxvk {
+       }
+ 
+       m_cmd->track(slice.buffer(), DxvkAccess::Read);
++      mergeCollectRead(slice.buffer().ptr());
+     }
+ 
+     template<bool AlwaysTrack, bool IsWritable>
+@@ -2242,6 +2365,7 @@ namespace dxvk {
+       DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
+         ? DxvkAccess::Write : DxvkAccess::Read;
+       m_cmd->track(view.buffer(), access);
++      mergeCollectRead(view.buffer());
+     }
+ 
+     template<bool AlwaysTrack, bool IsWritable>
+@@ -2256,6 +2380,7 @@ namespace dxvk {
+       DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
+         ? DxvkAccess::Write : DxvkAccess::Read;
+       m_cmd->track(view.image(), access);
++      mergeCollectRead(view.image());
+     }
+ 
+     void beginFrameCapture();
+diff --git a/src/dxvk/dxvk_gpu_query.h b/src/dxvk/dxvk_gpu_query.h
+index f763a9c..7c5f821 100644
+--- a/src/dxvk/dxvk_gpu_query.h
++++ b/src/dxvk/dxvk_gpu_query.h
+@@ -404,6 +404,22 @@ namespace dxvk {
+       const Rc<DxvkCommandList>&  cmd,
+       const Rc<DxvkQuery>&        query);
+ 
++    /**
++     * \brief Checks whether any query is enabled
++     *
++     * An enabled scoped query counts the work of every
++     * render pass recorded until it is disabled.
++     * \returns \c true if a query is enabled
++     */
++    bool hasEnabledQueries() const {
++      for (const auto& set : m_activeQueries) {
++        if (!set.queries.empty())
++          return true;
++      }
++
++      return false;
++    }
++
+     /**
+      * \brief Begins queries of a given type
+      * 
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index ed52368..7883fdb 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -27,6 +27,7 @@ namespace dxvk {
+     deviceFilter          = config.getOption<std::string>("dxvk.deviceFilter",        "");
+     lowerSinCos           = config.getOption<Tristate>("dxvk.lowerSinCos",            Tristate::Auto);
+     tilerMode             = config.getOption<Tristate>("dxvk.tilerMode",              Tristate::Auto);
++    mergeRenderPasses     = config.getOption<bool>    ("dxvk.mergeRenderPasses",      false);
+ 
+     auto budget = config.getOption<int32_t>("dxvk.maxMemoryBudget", 0);
+     maxMemoryBudget = VkDeviceSize(std::max(budget, 0)) << 20u;
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index 994fa9e..f89d070 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -64,6 +64,10 @@ namespace dxvk {
+     /// Whether to enable tiler optimizations
+     Tristate tilerMode = Tristate::Auto;
+ 
++    /// Whether to merge a render pass into a later one with the same
++    /// attachments when the passes between touch nothing either uses
++    bool mergeRenderPasses = false;
++
+     /// Overrides memory budget for DXVK
+     VkDeviceSize maxMemoryBudget = 0u;
+ 
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index 3c20bca..23c006e 100644
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -205,6 +205,13 @@ namespace dxvk {
+       { "dxgi.hideNvidiaGpu",              "False" },
+       { "d3d11.cachedDynamicResources",        "a" },
+     }} },
++    /* Grim Dawn - its point lights draw into one *
++     * target in three passes with others between *
++     * that touch neither: merged on a tiler, as  *
++     * DXMT does on Metal                         */
++    { R"(\\Grim Dawn\.exe$)", {{
++      { "dxvk.mergeRenderPasses",            "True" },
++    }} },
+     /* Crysis 3 Remastered                        *
+      * Cached dynamic buffers help massively      *
+      * in CPU bound game parts                    */
