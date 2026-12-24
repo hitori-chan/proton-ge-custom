@@ -1,0 +1,371 @@
+FEXCore: an image's immediates and displacements stay constants with the disk cache on, behind DiskCacheExactImages
+
+With the disk cache on, every disp32, most imm32 and a compare's imm8 became a move of four words that a cached block can have
+patched when it is loaded. That is meant for guest JITs, whose code differs in such fields from run to run. An image's code does
+not: only an address that the loader relocates does, eight bytes in 64-bit code. With the switch the other fields of an image's
+code stay constants, the cache compares their bytes with the rest of the block, and a guest address takes three words, not four.
+A block whose guest code changed between its decoding and its storing is not stored.
+
+The bytes are compared after the block's hash is taken, so that a write between the two is seen; a later one is not in the hash. A
+move read from a file is refused unless it has two or three words.
+
+With the cache on, a 3DNow! instruction's rip-relative operand was loaded one byte off: its last opcode byte follows the
+displacement, and the loader counts from the field's end. Such a field is no longer made patchable. This holds without the switch
+too.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 7b981c1e7..d702467be 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -227,6 +227,15 @@
+           "How much memory, if any, to use as a cache for the cache"
+         ]
+       },
++      "DiskCacheExactImages": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Keeps immediates and displacements of code from a mapped image as plain constants, as without the disk cache.",
++          "A cached block is then used only while every byte of its guest code is the same."
++        ]
++      },
+       "DiskCachePath": {
+         "Type": "str",
+         "Default": "",
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 75457fe56..5fe6bdda9 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -65,4 +65,9 @@ bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
+   return CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHEVALIDATION() || DiskCache.IsWritingDiskCache();
+ }
+ 
++bool FEXCore::Context::ContextImpl::WantsExactImages() const {
++  return Config.DiskCacheExactImages() && (DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache()) &&
++         !CodeCache.IsGeneratingCache && !FEXCore::Config::Get_ENABLECODECACHEVALIDATION();
++}
++
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 24eea40d0..ad7318f73 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -372,6 +372,7 @@ public:
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(LazyFloatMode, LAZYFLOATMODE);
++    FEX_CONFIG_OPT(DiskCacheExactImages, DISKCACHEEXACTIMAGES);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+@@ -464,6 +465,9 @@ public:
+ 
+   bool RequiresRelocatableConstants() const;
+ 
++  // DiskCacheExactImages, where the disk cache is the only one that code is written for.
++  bool WantsExactImages() const;
++
+ protected:
+   void UpdateAtomicTSOEmulationConfig() {
+     if (SupportsHardwareTSO) {
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 9176b5584..fe6d5cc38 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -575,6 +575,13 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
+   }
+ }
+ 
++void Arm64Emitter::LoadConstantFixed(ARMEmitter::Register Reg, uint64_t Constant, uint8_t Words) {
++  movz(ARMEmitter::Size::i64Bit, Reg, Constant & 0xFFFF);
++  for (uint8_t i = 1; i < Words; ++i) {
++    movk(ARMEmitter::Size::i64Bit, Reg, (Constant >> (i * 16)) & 0xFFFF, i * 16);
++  }
++}
++
+ void Arm64Emitter::PushCalleeSavedRegisters() {
+   // We need to save pairs of registers
+   // We save r19-r30
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index a0d6bc9ca..704647163 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -119,6 +119,9 @@ public:
+   };
+   void LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad = PadType::NOPAD, int MaxBytes = 0);
+ 
++  // A move of the low `Words` * 16 bits, always `Words` instructions, so that a relocation can write it again with another value.
++  void LoadConstantFixed(ARMEmitter::Register Reg, uint64_t Constant, uint8_t Words);
++
+ protected:
+   FEXCore::Context::ContextImpl* EmitterCTX;
+ 
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 87a110c84..d86472d9b 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -529,6 +529,21 @@ ApplyRIPMoveRelocation(ContextImpl& CTX, uint64_t GuestRIP, uint8_t RegisterInde
+   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Pointer, CPU::Arm64Emitter::PadType::DOPAD);
+ }
+ 
++static inline bool ApplyFixedRIPMoveRelocation(uint64_t GuestRIP, uint8_t RegisterIndex, uint8_t Words, uint64_t GuestEntry,
++                                               CPU::Arm64Emitter& Emitter) {
++  const uint64_t Pointer = GuestRIP + GuestEntry;
++  // Read from a file: another length would write over the code behind the move.
++  if (Words != 2 && Words != 3) {
++    return false;
++  }
++  // Two words are a 32-bit guest's address, which wraps. A 64-bit one that no longer fits has no place in this code.
++  if (Words != 2 && (Pointer >> (Words * 16)) != 0) {
++    return false;
++  }
++  Emitter.LoadConstantFixed(ARMEmitter::Register(RegisterIndex), Pointer, Words);
++  return true;
++}
++
+ static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize) {
+   uint64_t Raw = 0;
+   memcpy(&Raw, reinterpret_cast<const void*>(SiteAddress), ValueSize);
+@@ -580,6 +595,12 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
+       break;
+     }
+     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE: {
++      if (Reloc.RIPMove.Words) {
++        if (!ApplyFixedRIPMoveRelocation(Reloc.RIPMove.GuestRIP, Reloc.RIPMove.RegisterIndex, Reloc.RIPMove.Words, GuestEntry, Emitter)) {
++          return false;
++        }
++        break;
++      }
+       ApplyRIPMoveRelocation(CTX, Reloc.RIPMove.GuestRIP, Reloc.RIPMove.RegisterIndex, GuestEntry, Emitter);
+       break;
+     }
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index edda5515b..b8f1dae8d 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1088,6 +1088,7 @@ namespace DiskCache {
+         SmallReloc.Offset = Reloc.Header.Offset;
+         SmallReloc.Type = uint8_t(Reloc.Header.Type);
+         SmallReloc.RIPMove.RegisterIndex = Reloc.GuestRIP.RegisterIndex;
++        SmallReloc.RIPMove.Words = Reloc.GuestRIP.Words;
+         SmallReloc.RIPMove.GuestRIP = Reloc.GuestRIP.GuestRIP - GuestRIP;
+         SmallRelocs[SmallIdx++] = SmallReloc;
+         break;
+@@ -1181,6 +1182,12 @@ namespace DiskCache {
+       }
+       Header.GuestHash = XXH3_128bits_digest(&HashState);
+     }
++    // The hash is of guest memory as it is now. If another thread wrote there after a block was decoded, it names the new bytes and
++    // the code holds the old ones, in every later run too. So the check comes after it: a write later still is not in the hash.
++    std::atomic_thread_fence(std::memory_order_acquire);
++    if (!Thread->FrontendDecoder->DecodedBytesUnchanged()) {
++      return false;
++    }
+     memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
+ 
+     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index f65b88ca6..443b40f6f 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -95,7 +95,8 @@ namespace DiskCache {
+         uint64_t GuestRIP;
+       } RIPLiteral;
+       struct __attribute__((packed)) {
+-        uint8_t RegisterIndex;
++        uint8_t RegisterIndex : 5;
++        uint8_t Words         : 3;
+         uint64_t GuestRIP;
+       } RIPMove;
+       struct __attribute__((packed)) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 94e4ac522..9f96e65cf 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -70,6 +70,7 @@ static uint32_t MapVEXToReg(uint8_t vvvv, bool HasXMM) {
+ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
+   : Thread {Thread}
+   , CTX {static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX)}
++  , ExactImages {CTX->WantsExactImages()}
+   , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DefaultDecodedBufferSize} {
+ 
+   FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
+@@ -163,6 +164,9 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   auto ReadableSize = CheckRangeExecutable(Address, Size);
+   if (ReadableSize == Size) {
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
++    if (InstructionSize + Size <= MAX_INST_SIZE) {
++      std::memcpy(&Instruction[InstructionSize], &Res, Size);
++    }
+   } else {
+     HitNonExecutableRange = true;
+     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+@@ -1417,9 +1421,27 @@ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const
+   return !Uncacheable;
+ }
+ 
++bool Decoder::DecodedBytesUnchanged() const {
++  return std::ranges::all_of(BytesRead, [](const DecodedBytes& Inst) {
++    return std::memcmp(reinterpret_cast<const void*>(Inst.PC), Inst.Bytes.data(), Inst.Size) == 0;
++  });
++}
++
+ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
+   FEXCore::X86Tables::DecodedOperand* LiteralToPatch = nullptr;
+ 
++  if (ExactImageEnd) {
++    // An image's code is the same in each run but for the addresses that the loader relocates, and the cache compares every byte
++    // that is not masked before it uses a block. So a field stays a constant unless it is such an address: in 64-bit code eight
++    // bytes that point into the image itself. A wrong guess costs a compile, never a wrong constant.
++    const auto IsImageAddress = [this](const X86Tables::DecodedOperand& Op) {
++      return Op.IsLiteral() && Op.Literal() >= ExactImageBegin && Op.Literal() < ExactImageEnd;
++    };
++    if (LastFieldReadSize != 8 || !(std::ranges::any_of(DecodeInst->Src, IsImageAddress) || IsImageAddress(DecodeInst->Dest))) {
++      return;
++    }
++  }
++
+   // cmp *, imm8 - seen varying in mono jitted code
+   {
+     FEXCore::X86Tables::ModRMDecoded ModRM;
+@@ -1445,6 +1467,11 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
+     return;
+   }
+ 
++  // On loading, a rip-relative address is counted from the field's end: 3DNow!'s last opcode byte follows the displacement.
++  if (LastFieldReadOffset + LastFieldReadSize != DecodeInst->InstSize) {
++    return;
++  }
++
+   DataMaskType Type = DataMaskType::NONE;
+ 
+   // imm32 or imm64 at the end type instructions
+@@ -1661,6 +1688,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         break;
+       }
+ 
++      // Longer than an instruction can be is a thunk, whose bytes are not all in `Instruction`.
++      if (ExactImageEnd && DecodeInst->InstSize <= MAX_INST_SIZE) {
++        BytesRead.push_back({OpAddress, static_cast<uint8_t>(DecodeInst->InstSize), Instruction});
++      }
++
+       EraseBlock = false; // Block contains at least one valid instruction, so unset erase
+       ++TotalInstructions;
+       ++DecodedSize;
+@@ -1819,6 +1851,15 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+     }
+   }
+ 
++  ExactImageBegin = ExactImageEnd = 0;
++  BytesRead.clear();
++  if (ExactImages) {
++    if (auto SectionInfo = CTX->SyscallHandler->LookupExecutableFileSection(Thread, EntryPoint); SectionInfo && SectionInfo->FileStartVA) {
++      ExactImageBegin = SectionInfo->FileStartVA;
++      ExactImageEnd = std::max<uint64_t>(SectionInfo->EndVA, SectionInfo->FileStartVA + SectionInfo->FileInfo.MappedSize);
++    }
++  }
++
+   DecodedMinAddress = EntryPoint;
+   DecodedMaxAddress = EntryPoint;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index ade14bc44..21948c1de 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -74,6 +74,9 @@ public:
+     return &BlockInfo;
+   }
+ 
++  // Whether guest memory still holds the bytes that the last decode read. Known only for an image's code with DiskCacheExactImages, else true.
++  bool DecodedBytesUnchanged() const;
++
+   uint64_t DecodedMinAddress {};
+   uint64_t DecodedMaxAddress {~0ULL};
+ 
+@@ -104,6 +107,7 @@ private:
+ 
+   FEXCore::Core::InternalThreadState* Thread;
+   FEXCore::Context::ContextImpl* CTX;
++  const bool ExactImages;
+ 
+   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
+ 
+@@ -210,6 +214,18 @@ private:
+ 
+   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};
+ 
++  // DiskCacheExactImages: the mapped image the entry point lies in, empty for other code.
++  uint64_t ExactImageBegin {};
++  uint64_t ExactImageEnd {};
++
++  // DiskCacheExactImages: each instruction's bytes as they were read.
++  struct DecodedBytes final {
++    uint64_t PC;
++    uint8_t Size;
++    std::array<uint8_t, MAX_INST_SIZE> Bytes;
++  };
++  fextl::vector<DecodedBytes> BytesRead;
++
+   // ModRM rm decoding
+   using DecodeModRMPtr = void (FEXCore::Frontend::Decoder::*)(X86Tables::DecodedOperand* Operand, X86Tables::ModRMDecoded ModRM);
+   void DecodeModRM_16(X86Tables::DecodedOperand* Operand, X86Tables::ModRMDecoded ModRM);
+diff --git a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
+index bb00718c4..8418c0b27 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
+@@ -95,6 +95,14 @@ void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constan
+   MoveABI.GuestRIP.GuestRIP = Constant;
+   MoveABI.GuestRIP.RegisterIndex = Reg.Idx();
+ 
++  if (ExactImages && (Constant >> 48) == 0) {
++    // A guest address needs no fourth instruction. A 32-bit guest's needs no third.
++    MoveABI.GuestRIP.Words = CTX->Config.Is64BitMode() ? 3 : 2;
++    LoadConstantFixed(Reg, Constant, MoveABI.GuestRIP.Words);
++    Relocations.emplace_back(MoveABI);
++    return;
++  }
++
+   // Pointers are required to fit within 48-bit VA space.
+   // TODO: Force 6-byte `MaxSize`, with sign extension to 64-bit. Current code not smart enough to handle negatives.
+   // 48-bit sign extension works because x86-64 guests only receive 47-bit VA space, with 48-bit being reserved for kernel.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 0055b670e..6172477c3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -637,6 +637,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
+   , HostErrataNEPFalseDependency {ctx->HostFeatures.ErrataNEPFalseDependency != 0 && !ctx->HostFeatures.IsInstCountCI}
+   , CTX {ctx}
++  , ExactImages {ctx->WantsExactImages()}
+   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+ 
+   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 2b85cd5ec..0b751388f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -93,6 +93,7 @@ private:
+   ARMEmitter::BiDirectionalLabel* PendingTargetLabel {};
+   ARMEmitter::BiDirectionalLabel* PendingCallReturnTargetLabel {};
+   FEXCore::Context::ContextImpl* CTX {};
++  const bool ExactImages {};
+   const FEXCore::IR::IRListView* IR {};
+   uint64_t Entry {};
+   CPUBackend::CompiledCode CodeData {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/Relocations.h b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+index cbd5b2aab..90ffb5920 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Relocations.h
++++ b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+@@ -80,7 +80,10 @@ struct RelocGuestRIP final {
+   // GPR index the constant is being moved to (for non-literal relocations)
+   uint8_t RegisterIndex;
+ 
+-  char Pad[3];
++  // Instructions of a move of fixed length without padding, 0 for a padded LoadConstant.
++  uint8_t Words;
++
++  char Pad[2];
+ 
+   // The base RIP (to be moved by the register for non-literal relocations).
+   // In a serialized code cache, this is relative to the binary base address.

@@ -1,0 +1,214 @@
+FEXCore: the upper part of an image's addresses is shared in a block
+
+With DiskCacheExactImages, each rip-relative access of an image loaded its whole address in three words. An access now takes the
+address's low bits as its offset where its size allows, and what is left is loaded once for all accesses of the block that share
+it: two words where its low 16 bits are 0. A cached block that is loaded where those bits would not be 0 is refused, and compiled
+again. Only for plain accesses: an acquire load or a release store takes no offset.
+
+diff --git a/FEXCore/Source/Interface/Core/Addressing.h b/FEXCore/Source/Interface/Core/Addressing.h
+index 89aa36429..d3131e053 100644
+--- a/FEXCore/Source/Interface/Core/Addressing.h
++++ b/FEXCore/Source/Interface/Core/Addressing.h
+@@ -13,6 +13,10 @@ struct AddressMode {
+   Ref Index {nullptr};
+   int64_t Offset = 0;
+ 
++  // The guest address that Base holds, where Base is still ImageBase: data beside the code, reached from RIP.
++  Ref ImageBase {nullptr};
++  uint64_t ImageAddress = 0;
++
+   MemOffsetType IndexType = MemOffsetType::SXTX;
+   uint8_t IndexScale = 1;
+ 
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index fe6d5cc38..5779d8e70 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -575,9 +575,10 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
+   }
+ }
+ 
+-void Arm64Emitter::LoadConstantFixed(ARMEmitter::Register Reg, uint64_t Constant, uint8_t Words) {
+-  movz(ARMEmitter::Size::i64Bit, Reg, Constant & 0xFFFF);
+-  for (uint8_t i = 1; i < Words; ++i) {
++void Arm64Emitter::LoadConstantFixed(ARMEmitter::Register Reg, uint64_t Constant, uint8_t Words, bool LowZero) {
++  const uint8_t First = LowZero ? 1 : 0;
++  movz(ARMEmitter::Size::i64Bit, Reg, (Constant >> (First * 16)) & 0xFFFF, First * 16);
++  for (uint8_t i = First + 1; i < Words; ++i) {
+     movk(ARMEmitter::Size::i64Bit, Reg, (Constant >> (i * 16)) & 0xFFFF, i * 16);
+   }
+ }
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 704647163..388b7921b 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -120,7 +120,7 @@ public:
+   void LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad = PadType::NOPAD, int MaxBytes = 0);
+ 
+   // A move of the low `Words` * 16 bits, always `Words` instructions, so that a relocation can write it again with another value.
+-  void LoadConstantFixed(ARMEmitter::Register Reg, uint64_t Constant, uint8_t Words);
++  void LoadConstantFixed(ARMEmitter::Register Reg, uint64_t Constant, uint8_t Words, bool LowZero = false);
+ 
+ protected:
+   FEXCore::Context::ContextImpl* EmitterCTX;
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index d86472d9b..619aee0f4 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -533,6 +533,14 @@ static inline bool ApplyFixedRIPMoveRelocation(uint64_t GuestRIP, uint8_t Regist
+                                                CPU::Arm64Emitter& Emitter) {
+   const uint64_t Pointer = GuestRIP + GuestEntry;
+   // Read from a file: another length would write over the code behind the move.
++  const bool LowZero = Words == (3 | CPU::RelocGuestRIP::LOW_ZERO);
++  if (LowZero) {
++    // An image moves by whole 64 KiB. What moved by less has no place in this code.
++    if ((Pointer & 0xFFFF) != 0) {
++      return false;
++    }
++    Words = 3;
++  }
+   if (Words != 2 && Words != 3) {
+     return false;
+   }
+@@ -540,7 +548,7 @@ static inline bool ApplyFixedRIPMoveRelocation(uint64_t GuestRIP, uint8_t Regist
+   if (Words != 2 && (Pointer >> (Words * 16)) != 0) {
+     return false;
+   }
+-  Emitter.LoadConstantFixed(ARMEmitter::Register(RegisterIndex), Pointer, Words);
++  Emitter.LoadConstantFixed(ARMEmitter::Register(RegisterIndex), Pointer, Words, LowZero);
+   return true;
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
+index 8418c0b27..81c71a659 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
+@@ -97,8 +97,10 @@ void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constan
+ 
+   if (ExactImages && (Constant >> 48) == 0) {
+     // A guest address needs no fourth instruction. A 32-bit guest's needs no third.
+-    MoveABI.GuestRIP.Words = CTX->Config.Is64BitMode() ? 3 : 2;
+-    LoadConstantFixed(Reg, Constant, MoveABI.GuestRIP.Words);
++    const bool LowZero = CTX->Config.Is64BitMode() && (Constant & 0xFFFF) == 0;
++    const uint8_t Words = CTX->Config.Is64BitMode() ? 3 : 2;
++    MoveABI.GuestRIP.Words = Words | (LowZero ? FEXCore::CPU::RelocGuestRIP::LOW_ZERO : 0);
++    LoadConstantFixed(Reg, Constant, Words, LowZero);
+     Relocations.emplace_back(MoveABI);
+     return;
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/Relocations.h b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+index 90ffb5920..76f4667f1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Relocations.h
++++ b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+@@ -80,7 +80,9 @@ struct RelocGuestRIP final {
+   // GPR index the constant is being moved to (for non-literal relocations)
+   uint8_t RegisterIndex;
+ 
+-  // Instructions of a move of fixed length without padding, 0 for a padded LoadConstant.
++  // Instructions of a move of fixed length without padding, 0 for a padded LoadConstant. LOW_ZERO: the lowest 16 bits are zero and
++  // have none.
++  static constexpr uint8_t LOW_ZERO = 4;
+   uint8_t Words;
+ 
+   char Pad[2];
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 85147257e..1ddc95388 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4476,6 +4476,8 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
+                                     Op->PC + Operand.Data.RIPLiteral.DispOffset, 4);
+       } else {
+         A.Base = GetRelocatedPC(Op, static_cast<int32_t>(Operand.Data.RIPLiteral.Value));
++        A.ImageBase = A.Base;
++        A.ImageAddress = Op->PC + Op->InstSize + static_cast<int32_t>(Operand.Data.RIPLiteral.Value);
+       }
+     } else {
+       // 32bit this isn't RIP relative but instead absolute
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 7d4946774..45220de02 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -2689,9 +2689,31 @@ private:
+     return _LoadMemAutoTSO(RegClass::FPR, Size, ssa0, Align);
+   }
+ 
++  // An access to the image's own data: the instruction takes what fits of the address, and the accesses near each other in a block
++  // share the rest, two moves instead of three where it is a multiple of 64 KiB.
++  AddressMode ShareImageAddress(const AddressMode& A, OpSize Size, bool AtomicTSO) {
++    if (!A.ImageBase || A.Base != A.ImageBase || A.Index || A.Segment || AtomicTSO || A.AddrSize != OpSize::i64Bit || !CTX->WantsExactImages()) {
++      return A;
++    }
++
++    // What an unsigned scaled offset reaches. An 80-bit access has none.
++    const uint64_t Bytes = IR::OpSizeToSize(Size);
++    const uint64_t Reach = Bytes * 4096;
++    const uint64_t Address = A.ImageAddress + A.Offset;
++    if (!std::has_single_bit(Bytes) || Bytes > 16 || (Address & (Bytes - 1)) != 0 || (Address >> 48) != 0) {
++      return A;
++    }
++
++    AddressMode B = A;
++    B.Offset = Address & (Reach - 1);
++    B.Base = SharedEntrypointOffset(OpSize::i64Bit, Address - B.Offset - Entry);
++    B.ImageBase = nullptr;
++    return B;
++  }
++
+   Ref _LoadMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, OpSize Align = OpSize::i8Bit) {
+     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+-    const auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
++    const auto B = SelectAddressMode(this, ShareImageAddress(A, Size, AtomicTSO), GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+ 
+     if (AtomicTSO) {
+       return _LoadMemTSO(Class, Size, B.Base, B.Index, Align, B.IndexType, B.IndexScale);
+@@ -2754,7 +2776,7 @@ private:
+ 
+   Ref _StoreMemAutoTSO(RegClass Class, OpSize Size, const AddressMode& A, Ref Value, OpSize Align = OpSize::i8Bit) {
+     const bool AtomicTSO = IsTSOEnabled(Class) && !A.NonTSO;
+-    const auto B = SelectAddressMode(this, A, GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
++    const auto B = SelectAddressMode(this, ShareImageAddress(A, Size, AtomicTSO), GetGPROpSize(), CTX->HostFeatures.SupportsTSOImm9, AtomicTSO, Class != RegClass::GPR, Size);
+ 
+     if (AtomicTSO) {
+       return _StoreMemTSO(Class, Size, Value, B.Base, B.Index, Align, B.IndexType, B.IndexScale);
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.cpp b/FEXCore/Source/Interface/IR/IREmitter.cpp
+index 6c8ed5d11..096025d43 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.cpp
++++ b/FEXCore/Source/Interface/IR/IREmitter.cpp
+@@ -191,6 +191,7 @@ void IREmitter::SetCurrentCodeBlock(Ref Node) {
+ 
+   // Constants are pooled only within a single block.
+   NrConstants = 0;
++  NrImageRefs = 0;
+ }
+ 
+ } // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+index 711ab54f9..e9e7b0f55 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -252,6 +252,25 @@ public:
+   Ref ConstantRefs[32];
+   uint32_t NrConstants;
+ 
++  // The upper parts of the image's addresses that a block has loaded.
++  int64_t ImageOffsets[8];
++  Ref ImageRefs[8];
++  uint32_t NrImageRefs;
++
++  Ref SharedEntrypointOffset(OpSize Size, int64_t Offset) {
++    for (unsigned i = 0; i < std::min(NrImageRefs, 8u); ++i) {
++      if (ImageOffsets[i] == Offset) {
++        return ImageRefs[i];
++      }
++    }
++
++    Ref R = _EntrypointOffset(Size, Offset);
++    unsigned i = (NrImageRefs++) & 7;
++    ImageOffsets[i] = Offset;
++    ImageRefs[i] = R;
++    return R;
++  }
++
+   Ref Constant(int64_t Value, ConstPad Pad = IR::ConstPad::NoPad, int32_t MaxBytes = 0) {
+     const ConstantData Data {
+       .Value = Value,

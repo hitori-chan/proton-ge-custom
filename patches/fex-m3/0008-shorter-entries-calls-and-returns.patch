@@ -1,0 +1,861 @@
+FEXCore: shorter entries, calls and returns, behind ShortCalls
+
+- A block no longer stores its header's address in the thread's state. Who needs the block of a host address (the SMC tracking,
+  the invalidation) finds it in an index of the code buffer, a bit for each 16 bytes, set before the block can run.
+- A return address is loaded in one instruction, from a literal behind the block; a block too large for its reach is compiled
+  again with far jumps, which hold the address themselves.
+- A predicted return skips the suspend check that every other entry makes.
+- An indirect branch's lookup keeps only the first level's hit in line. The miss lies behind the unit's code, and the returns of a
+  unit that use the same register share one.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index d702467be..4cba712c3 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -648,6 +648,15 @@
+           "Can be dangerous due to aligned loadstores through the same code now become non-atomic."
+         ]
+       },
++      "ShortCalls": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Shorter entries, calls and returns: a block no longer stores its header's address, a return address is loaded in one",
++          "instruction, and a predicted return skips the suspend check that every other entry makes."
++        ]
++      },
+       "LazyFloatMode": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 5fe6bdda9..2392dbc7a 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -70,4 +70,9 @@ bool FEXCore::Context::ContextImpl::WantsExactImages() const {
+          !CodeCache.IsGeneratingCache && !FEXCore::Config::Get_ENABLECODECACHEVALIDATION();
+ }
+ 
++bool FEXCore::Context::ContextImpl::WantsShortCalls() const {
++  return Config.ShortCalls() && !CodeCache.IsGeneratingCache && !FEXCore::Config::Get_ENABLECODECACHINGWIP() &&
++         !FEXCore::Config::Get_ENABLECODECACHEVALIDATION();
++}
++
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index ad7318f73..b0bf33443 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -147,9 +147,9 @@ public:
+ 
+   void HandleCallback(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP) override;
+ 
+-  bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
+-  bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
+-  uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
++  bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) override;
++  bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+@@ -372,6 +372,7 @@ public:
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(LazyFloatMode, LAZYFLOATMODE);
++    FEX_CONFIG_OPT(ShortCalls, SHORTCALLS);
+     FEX_CONFIG_OPT(DiskCacheExactImages, DISKCACHEEXACTIMAGES);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+@@ -468,6 +469,9 @@ public:
+   // DiskCacheExactImages, where the disk cache is the only one that code is written for.
+   bool WantsExactImages() const;
+ 
++  // ShortCalls, where every block lives in a CodeBuffer: those that another cache maps have no index of their starts.
++  bool WantsShortCalls() const;
++
+ protected:
+   void UpdateAtomicTSOEmulationConfig() {
+     if (SupportsHardwareTSO) {
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ac39051ed..ceeaa2213 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -338,23 +338,35 @@ namespace CPU {
+     return nullptr;
+   }
+ 
+-  bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
+-    const auto CheckCodeBuffer = [](const CodeBuffer& Buffer, uintptr_t Address) {
+-      const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
+-      const uintptr_t LastPageAddr = BufferPtr + Buffer.UsableSize();
+-      return (Address >= BufferPtr && Address < LastPageAddr);
+-    };
++  static bool IsAddressIn(const CodeBuffer& Buffer, uintptr_t Address) {
++    const auto BufferPtr = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
++    const uintptr_t LastPageAddr = BufferPtr + Buffer.UsableSize();
++    return (Address >= BufferPtr && Address < LastPageAddr);
++  }
+ 
+-    if (CheckCodeBuffer(*CurrentCodeBuffer, Address)) {
++  bool CPUBackend::IsAddressInCodeBuffer(uintptr_t Address) const {
++    if (IsAddressIn(*CurrentCodeBuffer, Address)) {
+       return true;
+     }
+     for (const auto& Buffer : SignalHandlerCodeBuffers) {
+-      if (CheckCodeBuffer(*Buffer, Address)) {
++      if (IsAddressIn(*Buffer, Address)) {
+         return true;
+       }
+     }
+     return false;
+   }
+ 
++  auto CPUBackend::FindBlockHeader(uintptr_t Address) const -> const JITCodeHeader* {
++    if (IsAddressIn(*CurrentCodeBuffer, Address)) {
++      return reinterpret_cast<const JITCodeHeader*>(CurrentCodeBuffer->FindBlockStart(Address));
++    }
++    for (const auto& Buffer : SignalHandlerCodeBuffers) {
++      if (IsAddressIn(*Buffer, Address)) {
++        return reinterpret_cast<const JITCodeHeader*>(Buffer->FindBlockStart(Address));
++      }
++    }
++    return nullptr;
++  }
++
+ } // namespace CPU
+ } // namespace FEXCore
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 1d19bc123..80950a9ea 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -133,6 +133,9 @@ namespace CPU {
+ 
+     bool IsAddressInCodeBuffer(uintptr_t Address) const;
+ 
++    // The header of the block that a host address lies in. Null if it lies in no buffer of this thread or that has no index.
++    const JITCodeHeader* FindBlockHeader(uintptr_t Address) const;
++
+     // Updates the CodeBuffer if needed and returns a reference to the old one.
+     // The returned reference should be kept alive carefully to avoid early deletion of resources.
+     [[nodiscard]]
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9340b627b..0831d4de5 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -120,37 +120,41 @@ struct GetFrameBlockInfoResult {
+   const CPU::CPUBackend::JITCodeHeader* InlineHeader;
+   const CPU::CPUBackend::JITCodeTail* InlineTail;
+ };
+-static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* Frame) {
+-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
++static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  auto InlineHeader = Thread->CPUBackend->FindBlockHeader(HostPC);
++  if (!InlineHeader) {
++    // Without an index the block has stored where its header is.
++    InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(Thread->CurrentFrame->State.InlineJITBlockHeader);
++  }
+ 
+   if (InlineHeader) {
+-    auto InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
++    auto InlineTail =
++      reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(reinterpret_cast<uintptr_t>(InlineHeader) + InlineHeader->OffsetToBlockTail);
+     return {InlineHeader, InlineTail};
+   }
+ 
+   return {InlineHeader, nullptr};
+ }
+ 
+-bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
+-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) {
++  auto [_, InlineTail] = GetFrameBlockInfo(Thread, HostPC);
+   return InlineTail && (Address + Size > InlineTail->RIP && Address < InlineTail->RIP + InlineTail->GuestSize);
+ }
+ 
+-bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) {
+-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++bool ContextImpl::IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  auto [_, InlineTail] = GetFrameBlockInfo(Thread, HostPC);
+   return InlineTail && InlineTail->SingleInst;
+ }
+ 
+-uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) {
+-  auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  auto [_, InlineTail] = GetFrameBlockInfo(Thread, HostPC);
+   return InlineTail ? InlineTail->RIP : 0;
+ }
+ 
+ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   const auto Frame = Thread->CurrentFrame;
+-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread, HostPC);
++  const uint64_t BlockBegin = reinterpret_cast<uint64_t>(InlineHeader);
+ 
+   if (InlineHeader) {
+     // Check if the host PC is currently within a code block.
+@@ -158,8 +162,7 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
+     // This is currently as close as FEX can get RIP reconstructions.
+     if (HostPC >= reinterpret_cast<uint64_t>(BlockBegin) && HostPC < reinterpret_cast<uint64_t>(BlockBegin + InlineTail->Size)) {
+ 
+-      auto RIPEntry =
+-        reinterpret_cast<const uint8_t*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
++      auto RIPEntry = reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+ 
+       // Reconstruct RIP from JIT entries for this block.
+       uint64_t StartingHostPC = BlockBegin;
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index 7d553cd41..490fa1f1d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -62,6 +62,14 @@ DEF_OP(EntrypointOffset) {
+     Mask = 0xFFFF'FFFFULL;
+   }
+ 
++  if (ShortCalls && Op->ReturnAddress && OpSize == IR::OpSize::i64Bit && !RequiresFarARM64Jumps) {
++    // A load costs its latency, which nothing waits for here.
++    auto& Pending = PendingGuestRIPs.emplace_back();
++    Pending.GuestRIP = Constant;
++    (void)ldr(GetReg(Node).X(), &Pending.Label);
++    return;
++  }
++
+   InsertGuestRIPMove(GetReg(Node), Constant & Mask);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index ae3ed51e4..5aeadd075 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -9,6 +9,7 @@ $end_info$
+ #include "FEXCore/IR/IR.h"
+ #include "Interface/Core/LookupCache.h"
+ 
++#include "Interface/Core/JIT/DebugData.h"
+ #include "Interface/Core/JIT/JITClass.h"
+ 
+ #include <FEXCore/Core/Thunks.h>
+@@ -17,6 +18,8 @@ $end_info$
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/MathUtils.h>
+ 
++#include <algorithm>
++
+ namespace FEXCore::CPU {
+ 
+ DEF_OP(CallbackReturn) {
+@@ -199,26 +202,36 @@ DEF_OP(ExitFunction) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      if (!ShortCalls) {
++        (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      }
+     }
+ 
+-    // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
++    if (!ShortCalls || Op->Hint != IR::BranchHint::Return) {
++      EmitL1Lookup(RipReg);
++    }
+ 
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    if (ShortCalls) {
++      // The usual way goes straight on. The rest is in EmitLookupMisses(), one for all of a unit's returns by the same register.
++      const bool Return = Op->Hint == IR::BranchHint::Return;
++      auto Pending = std::ranges::find_if(PendingLookups, [&](const PendingLookup& It) { return Return && It.Return && It.RipReg == RipReg; });
++      if (Pending == PendingLookups.end()) {
++        const uint64_t GuestEntryOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
++        PendingLookups.push_back({{}, {}, RipReg, GuestEntryOffset, Return});
++        Pending = std::prev(PendingLookups.end());
++      }
++      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Pending->Miss);
++      if (!Return) {
++        BindOrRestart(&Pending->Back);
++      }
++    } else {
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+ 
+-    // Note: sub+cbnz used over cmp+br to preserve flags.
+-    sub(TMP1, TMP1, RipReg.X());
+-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+-    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++      (void)Bind(&SkipFullLookup);
++    }
+ 
+-    (void)Bind(&SkipFullLookup);
+     if (Op->Hint == IR::BranchHint::Call) {
+       ARMEmitter::ForwardLabel l_CallReturn;
+       if (!Op->CallReturnBlock.IsInvalid()) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 6172477c3..f45008d33 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -638,6 +638,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   , HostErrataNEPFalseDependency {ctx->HostFeatures.ErrataNEPFalseDependency != 0 && !ctx->HostFeatures.IsInstCountCI}
+   , CTX {ctx}
+   , ExactImages {ctx->WantsExactImages()}
++  , ShortCalls {ctx->WantsShortCalls()}
+   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+ 
+   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
+@@ -799,6 +800,43 @@ void Arm64JITCore::EmitFloatModeCheck() {
+   FloatModeKnown = true;
+ }
+ 
++void Arm64JITCore::EmitL1Lookup(ARMEmitter::Register RipReg) {
++  // L1 Cache
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++
++  // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++  // L1Mask is pre-shifted.
++  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++  add(TMP1, TMP1, TMP2);
++
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++
++  // Note: sub+cbnz used over cmp+br to preserve flags. The host code is in TMP2 where TMP1 is zero.
++  sub(TMP1, TMP1, RipReg.X());
++}
++
++void Arm64JITCore::EmitLookupMisses() {
++  // NZCV is live, as in ExitFunction.
++  for (auto& Pending : PendingLookups) {
++    BindOrRestart(&Pending.Miss);
++    DebugData->GuestOpcodes.push_back({Pending.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    ARMEmitter::ForwardLabel Found;
++    if (Pending.Return) {
++      EmitL1Lookup(Pending.RipReg);
++      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Found);
++    }
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++    str(Pending.RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++    if (Pending.Return) {
++      (void)Bind(&Found);
++      ret(TMP2);
++    } else {
++      b_OrRestart(&Pending.Back);
++    }
++    Align(8);
++  }
++}
++
+ void Arm64JITCore::EmitFloatModeStubs() {
+   for (auto& Pending : PendingFloatModeStubs) {
+     BindOrRestart(&Pending.Stub);
+@@ -840,16 +878,11 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   }
+ }
+ 
+-void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+-  // Get the address of the JITCodeHeader and store in to the core state.
+-  // Two instruction cost, each 1 cycle.
+-  adr_OrRestart(TMP1, &HeaderLabel);
+-  str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
+-
+-  if (CheckTF) {
+-    EmitTFCheck();
+-  }
++bool Arm64JITCore::HasSuspendInterruptCheck() const {
++  return CTX->Config.NeedsPendingInterruptFaultCheck || CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux;
++}
+ 
++void Arm64JITCore::AllocateSpillSlots() {
+   if (SpillSlots) {
+     const auto TotalSpillSlotsSize = SpillSlots * MaxSpillSlotSize;
+ 
+@@ -860,11 +893,24 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
+       sub(ARMEmitter::Size::i64Bit, ARMEmitter::XReg::rsp, ARMEmitter::XReg::rsp, TMP1, ARMEmitter::ExtendedType::LSL_64, 0);
+     }
+   }
++}
++
++void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
++  if (!ShortCalls) {
++    // Get the address of the JITCodeHeader and store in to the core state.
++    // Two instruction cost, each 1 cycle.
++    adr_OrRestart(TMP1, &HeaderLabel);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++  }
++
++  if (CheckTF) {
++    EmitTFCheck();
++  }
+ 
++  AllocateSpillSlots();
+   EmitSuspendInterruptCheck();
+ }
+ 
+-
+ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(size_t Size) {
+   CodeBuffer::CodeBufferAllocation AllocatedInfo {};
+   LOGMAN_THROW_A_FMT(CurrentCodeBuffer->LookupCache.get() == ThreadState->LookupCache->Shared, "INVARIANT VIOLATED: SharedLookupCache "
+@@ -888,6 +934,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+     }
+   }
+ 
++  CurrentCodeBuffer->AddBlockStart(AllocatedInfo.BufferAllocationOffset);
+   return AllocatedInfo;
+ }
+ 
+@@ -923,6 +970,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
+   PendingFloatModeStubs.clear();
++  PendingEntries.clear();
++  PendingGuestRIPs.clear();
++  PendingLookups.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1004,6 +1054,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+         uint64_t BlockStartRIP = Entry + BlockIROp->GuestEntryOffset;
+ 
+         const auto IsReturnTarget = CallReturnTargets.try_emplace(Node).first;
++        const bool FollowsItsCall = PendingCallReturnTargetLabel == &IsReturnTarget->second;
+         if (PendingTargetLabel) {
+           // If there is a fallthrough branch to this block, skip over the entrypoint code.
+           b_OrRestart(Target);
+@@ -1013,11 +1064,24 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+         }
+         PendingCallReturnTargetLabel = nullptr;
+ 
+-        BindOrRestart(&IsReturnTarget->second);
+-        CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ 
+-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
++        if (ShortCalls && !CheckTF) {
++          // A predicted return needs no suspend check: returns alone make no loop, and each call has one at its target.
++          // Where the call falls through to here, the entry that every other way in takes is out of line.
++          if (FollowsItsCall && HasSuspendInterruptCheck()) {
++            PendingEntries.push_back({BlockStartRIP, BlockIROp->GuestEntryOffset, &IsReturnTarget->second});
++          } else {
++            CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++            EmitSuspendInterruptCheck();
++          }
++          BindOrRestart(&IsReturnTarget->second);
++          AllocateSpillSlots();
++        } else {
++          BindOrRestart(&IsReturnTarget->second);
++          CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
++          EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
++        }
+       }
+ 
+       if (PendingCallReturnTargetLabel) {
+@@ -1065,6 +1129,13 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   EmitFloatModeStubs();
+ 
++  for (auto& Pending : PendingEntries) {
++    CodeData.EntryPoints.emplace(Pending.GuestRIP, GetCursorAddress<uint8_t*>());
++    DebugData->GuestOpcodes.push_back({Pending.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    EmitSuspendInterruptCheck();
++    b_OrRestart(Pending.Return);
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+@@ -1092,9 +1163,17 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     dc64(PendingJumpThunk.CallerAddress - ThunkAddress); // CallerOffset
+   }
+ 
++  EmitLookupMisses();
++
+   BindOrRestart(&l_ExitLink);
+   PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
+ 
++  for (auto& Pending : PendingGuestRIPs) {
++    Align(8);
++    BindOrRestart(&Pending.Label);
++    PlaceNamedSymbolLiteral(InsertGuestRIPLiteral(Pending.GuestRIP));
++  }
++
+   // CodeSize not including the header or tail data.
+   const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 0b751388f..4c5f0aeb9 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -94,6 +94,7 @@ private:
+   ARMEmitter::BiDirectionalLabel* PendingCallReturnTargetLabel {};
+   FEXCore::Context::ContextImpl* CTX {};
+   const bool ExactImages {};
++  const bool ShortCalls {};
+   const FEXCore::IR::IRListView* IR {};
+   uint64_t Entry {};
+   CPUBackend::CompiledCode CodeData {};
+@@ -116,6 +117,31 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // ShortCalls: an entry with its checks, for a block that its own call falls through to.
++  struct PendingEntry {
++    uint64_t GuestRIP;
++    uint64_t GuestEntryOffset;
++    ARMEmitter::BiDirectionalLabel* Return;
++  };
++  fextl::vector<PendingEntry> PendingEntries;
++
++  // ShortCalls: return addresses, loaded from behind the code.
++  struct PendingGuestRIP {
++    ARMEmitter::ForwardLabel Label;
++    uint64_t GuestRIP;
++  };
++  fextl::vector<PendingGuestRIP> PendingGuestRIPs;
++
++  // ShortCalls: what an indirect branch does when it misses, behind the code.
++  struct PendingLookup {
++    ARMEmitter::ForwardLabel Miss;
++    ARMEmitter::BackwardLabel Back;
++    ARMEmitter::Register RipReg;
++    uint64_t GuestEntryOffset;
++    bool Return;
++  };
++  fextl::vector<PendingLookup> PendingLookups;
++
+   // LazyFloatMode: the out of line part of a block's check, which sets FPCR's bits and returns.
+   struct PendingFloatModeStub {
+     ARMEmitter::ForwardLabel Stub;
+@@ -378,6 +404,12 @@ private:
+   };
+ 
+   void EmitLinkedBranch(uint64_t GuestRIP, bool Call, uint64_t PatchSiteAddress = 0, uint8_t PatchSiteSize = 0) {
++    // The linker reads the instruction two before a branch, to tell a call from a jump. ShortCalls may leave none in the block: the
++    // header is one, this the other.
++    if (GetCursorAddress<uint8_t*>() < CodeData.BlockBegin + 8) {
++      nop();
++    }
++
+     PendingJumpThunks.push_back({GetCursorAddress<uint64_t>(), GuestRIP, {}, PatchSiteAddress, PatchSiteSize});
+     auto& Thunk = PendingJumpThunks.back();
+     BindOrRestart(&Thunk.Label);
+@@ -669,8 +701,16 @@ private:
+ 
+   void EmitSuspendInterruptCheck();
+ 
++  bool HasSuspendInterruptCheck() const;
++
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+ 
++  void AllocateSpillSlots();
++
++  void EmitL1Lookup(ARMEmitter::Register RipReg);
++
++  void EmitLookupMisses();
++
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 
+ #define DEF_OP(x) void Op_##x(IR::IROp_Header const* IROp, IR::Ref Node)
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 356fc3bb1..85147257e 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -483,7 +483,7 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+   // Call instruction only uses up to 32-bit signed displacement
+   const int64_t TargetOffset = Op->Src[0].Literal();
+ 
+-  const auto ConstantPC = GetRelocatedPC(Op);
++  const auto ConstantPC = GetReturnAddress(Op);
+ 
+   // Push the return address.
+   Push(GPRSize, ConstantPC);
+@@ -511,7 +511,7 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+   Ref JMPPCOffset = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+ 
+   // Push the return address.
+-  auto ConstantPC = GetRelocatedPC(Op);
++  auto ConstantPC = GetReturnAddress(Op);
+   Push(Size, ConstantPC);
+ 
+   // Store the RIP
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index d3e523d9b..7d4946774 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1647,6 +1647,10 @@ private:
+     return _GetRelocatedPC(Op, Offset, false);
+   }
+ 
++  Ref GetReturnAddress(const FEXCore::X86Tables::DecodedOp& Op) {
++    return _EntrypointOffset(GetGPROpSize(), Op->PC + Op->InstSize - Entry, true);
++  }
++
+   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock) {
+     uint64_t PatchOffset = 0;
+     uint64_t PatchSize = 0;
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee502364..17c6b7029 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -16,7 +16,7 @@ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
+-CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
++CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed, bool ShouldIndexBlocks)
+   : AllocatedSize(Size) {
+   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+@@ -35,6 +35,11 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   // Huge-pages reduce the amount of iTLB misses dramatically when it works.
+   FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
+ 
++  if (ShouldIndexBlocks) {
++    BlockStarts = static_cast<uint64_t*>(FEXCore::Allocator::VirtualAlloc(BlockStartsSize()));
++    LOGMAN_THROW_A_FMT(!!BlockStarts, "Couldn't allocate the index of a code buffer");
++  }
++
+   LookupCache = fextl::make_unique<GuestToHostMap>();
+ 
+   CodeBufferEnd = Ptr + UsableSize();
+@@ -42,6 +47,9 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
++  if (BlockStarts) {
++    FEXCore::Allocator::VirtualFree(BlockStarts, BlockStartsSize());
++  }
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
+ 
+@@ -49,11 +57,15 @@ SharedCodeBufferManager::SharedCodeBufferManager() {
+   FEX_CONFIG_OPT(GlobalJITNaming, GLOBALJITNAMING);
+   FEX_CONFIG_OPT(LibraryJITNaming, LIBRARYJITNAMING);
+   FEX_CONFIG_OPT(BlockJITNaming, BLOCKJITNAMING);
++  FEX_CONFIG_OPT(ShortCalls, SHORTCALLS);
+ 
+   // Only name the JIT buffers if perf JIT naming is disabled.
+   // `perf top` prefers VMA names over the JIT symbols file for some reason.
+   // Breaks memory tracking when naming is enabled, but it's a debug feature so it isn't expected to be enabled by default.
+   NameJITBuffers = !(GlobalJITNaming || LibraryJITNaming || BlockJITNaming);
++
++  // Without its header's address in the thread's state, a block is found by a host address in it.
++  IndexBlocks = ShortCalls;
+ }
+ 
+ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size) {
+@@ -79,7 +91,7 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+   }
+ #endif
+ 
+-  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
++  auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers, IndexBlocks);
+ 
+   Latest = Buffer;
+ 
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index be7de210b..5d59849b5 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -12,8 +12,11 @@ $end_info$
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ 
++#include <atomic>
++#include <bit>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ 
+ namespace FEXCore {
+ struct GuestToHostMap;
+@@ -23,7 +26,7 @@ namespace FEXCore::CPU {
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+ 
+-  CodeBuffer(size_t Size, bool ShouldBeNamed);
++  CodeBuffer(size_t Size, bool ShouldBeNamed, bool ShouldIndexBlocks);
+   CodeBuffer(const CodeBuffer&) = delete;
+   CodeBuffer& operator=(const CodeBuffer&) = delete;
+   CodeBuffer(CodeBuffer&& oth) = delete;
+@@ -83,16 +86,52 @@ struct CodeBuffer {
+ 
+   // Trivially reset the allocator.
+   void Reset() {
++    if (BlockStarts) {
++      memset(BlockStarts, 0, BlockStartsSize());
++    }
+     CodeBufferOffset = Ptr;
+   }
+ 
++  // Records that a block starts at `Block`. To be called before the block can be run.
++  void AddBlockStart(const uint8_t* Block) {
++    if (BlockStarts) {
++      const size_t Index = (Block - Ptr) / BlockAlignment;
++      std::atomic_ref<uint64_t>(BlockStarts[Index / 64]).fetch_or(1ULL << (Index % 64), std::memory_order_release);
++    }
++  }
++
++  // The start of the block that `Address`, in this buffer, lies in. Null without an index. Safe in a signal handler.
++  const uint8_t* FindBlockStart(uintptr_t Address) const {
++    if (!BlockStarts) {
++      return nullptr;
++    }
++    const size_t Index = (Address - reinterpret_cast<uintptr_t>(Ptr)) / BlockAlignment;
++    size_t Word = Index / 64;
++    uint64_t Starts = std::atomic_ref<uint64_t>(BlockStarts[Word]).load(std::memory_order_acquire) & (~0ULL >> (63 - Index % 64));
++    while (!Starts) {
++      if (Word-- == 0) {
++        return nullptr;
++      }
++      Starts = std::atomic_ref<uint64_t>(BlockStarts[Word]).load(std::memory_order_acquire);
++    }
++    return Ptr + (Word * 64 + 63 - std::countl_zero(Starts)) * BlockAlignment;
++  }
++
+   // Returns the base of the buffer.
+   uint8_t* GetBufferBase() const {
+     return Ptr;
+   }
+ 
+ private:
++  static constexpr size_t BlockAlignment = 16;
++
++  // A bit for each 16 bytes of the buffer.
++  size_t BlockStartsSize() const {
++    return AlignUp(AllocatedSize / BlockAlignment / 8, FEXCore::Utils::FEX_PAGE_SIZE);
++  }
++
+   uint8_t* Ptr;
++  uint64_t* BlockStarts {};
+   uint8_t* CodeBufferEnd;
+   size_t AllocatedSize; // including guard page; see UsableSize()
+ 
+@@ -134,5 +173,6 @@ private:
+   fextl::shared_ptr<CodeBuffer> AllocateNew(size_t Size);
+ 
+   bool NameJITBuffers {true};
++  bool IndexBlocks {false};
+ };
+ } // namespace FEXCore::CPU
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 4b79cf35c..5cf01d1cb 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -940,8 +940,9 @@
+       }
+     },
+     "ALU": {
+-      "GPR = EntrypointOffset OpSize:#Size, i64:$Offset": {
++      "GPR = EntrypointOffset OpSize:#Size, i64:$Offset, i1:$ReturnAddress{false}": {
+         "Desc": ["Returns the <entrypoint> + Offset address",
++                 "ReturnAddress: nothing waits for the value, a call's return address that is only stored",
+                  "When the size is 4 bytes then 32-bit overflow and underflow needs to work"
+                 ],
+         "DestSize": "Size",
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb22e..b26cd05ce 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2045,10 +2045,13 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+     return std::nullopt;
+   }
+ 
+-  const auto Frame = Thread->CurrentFrame;
+-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
+-  auto InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
++  auto InlineHeader = Thread->CPUBackend->FindBlockHeader(ProgramCounter);
++  if (!InlineHeader) {
++    // Without an index the block has stored where its header is.
++    InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(Thread->CurrentFrame->State.InlineJITBlockHeader);
++  }
++  auto InlineTail =
++    reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(reinterpret_cast<uintptr_t>(InlineHeader) + InlineHeader->OffsetToBlockTail);
+ 
+   // Check some instructions first that don't do any backpatching.
+   if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 7e1d30770..cd96126fc 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -79,9 +79,11 @@ public:
+ 
+   FEX_DEFAULT_VISIBILITY virtual void HandleCallback(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP) = 0;
+ 
+-  FEX_DEFAULT_VISIBILITY virtual bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) = 0;
+-  FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) = 0;
+-  FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) = 0;
++  ///< About the block that `HostPC`, an address in a code buffer of this thread, lies in.
++  FEX_DEFAULT_VISIBILITY virtual bool
++  IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t Address, uint64_t Size) = 0;
++  FEX_DEFAULT_VISIBILITY virtual bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+ 
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 94bdd378b..5fa7e0d75 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -117,8 +117,9 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+ 
+     auto CTX = Thread->CTX;
+-    if (CTX->IsAddressInCodeBuffer(Thread, ArchHelpers::Context::GetPc(ucontext)) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+-        CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
++    const auto HostPC = ArchHelpers::Context::GetPc(ucontext);
++    if (CTX->IsAddressInCodeBuffer(Thread, HostPC) && !CTX->IsCurrentBlockSingleInst(Thread, HostPC) &&
++        CTX->IsAddressInCurrentBlock(Thread, HostPC, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+       // If we are not in a single-instruction block, and the SMC write address could intersect with the current block,
+       // reconstruct the context and repeat the faulting instruction as a single-instruction block so any SMC it performs
+       // is immediately picked up.
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 98b87b1bf..68cee2a65 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -915,8 +915,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     std::scoped_lock Lock(ThreadCreationMutex);
+     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+-      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
++      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(Thread, NativeContext->Pc) &&
++          CTX->IsAddressInCurrentBlock(Thread, NativeContext->Pc, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+         Exception::ReconstructThreadState(Thread, *NativeContext);
+         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 155403d35..cf2bcc809 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -282,7 +282,7 @@ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThre
+     return;
+   }
+ 
+-  uint64_t BlockEntry = CTX.GetGuestBlockEntry(Thread);
++  uint64_t BlockEntry = CTX.GetGuestBlockEntry(Thread, HostPc);
+   LogMan::Msg::DFmt("Detected mono backpatcher at: {:X}", BlockEntry);
+   DisableSMCDetection();
+   {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 855846240..396577a63 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -932,8 +932,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+       if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+-        if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+-            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
++        if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread, Context->Pc) &&
++            CTX->IsAddressInCurrentBlock(Thread, Context->Pc, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+           Context::ReconstructThreadState(Context);
+           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+                             Thread->CurrentFrame->State.rip, FaultAddress);
