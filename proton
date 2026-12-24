@@ -3116,10 +3116,12 @@ class Session:
 
         if platform.machine() == 'aarch64':
             self.env.setdefault("FEX_DISKCACHE", "1")
-            # The fork's FEX patches (patches/fex-m3/, 0006 to 0009); a 0 in the game's launch options turns one off.
+            # The fork's FEX and Wine patches (patches/fex-m3/ 0006 to 0009, wine-hotfixes/m3/ 0007); a 0 in the game's
+            # launch options turns one off.
             self.env.setdefault("FEX_LAZYFLOATMODE", "1")
             self.env.setdefault("FEX_DISKCACHEEXACTIMAGES", "1")
             self.env.setdefault("FEX_SHORTCALLS", "1")
+            self.env.setdefault("WINE_EC_DIRECT_IMPORTS", "1")
             if os.environ.get("SteamGameId", 0) == "1167630": # Teardown
                 # https://github.com/microsoft/mimalloc/issues/958
                 self.env["MIMALLOC_DISABLE_REDIRECT"] = "1"
