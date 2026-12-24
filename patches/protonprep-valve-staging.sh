@@ -1330,7 +1330,9 @@ apply_all_in_dir() {
 
 ### (3) FEX PATCHING ###
 
-    # no FPCR write at an ARM64EC exit when nothing changed; no preserve_all on MinGW (clang 23 lays its frame out wrong)
+    # no FPCR write at an ARM64EC exit when nothing changed; no preserve_all on MinGW (clang 23 lays its frame out wrong);
+    # behind switches that the proton script turns on: FPCR's x86 modes set at the first float operation, an image's
+    # constants kept constants with the disk cache on, shorter entries, calls and returns
     pushd FEX
     echo "FEX: -AARCH64- our fixes"
     apply_all_in_dir "../patches/fex-m3/"

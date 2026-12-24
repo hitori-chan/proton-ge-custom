@@ -1,0 +1,309 @@
+FEXCore: FPCR's NEP and AH set at the first float operation, behind LazyFloatMode
+
+Each call from x86 into native ARM64EC code and back wrote FPCR twice. With the switch the bits stay clear on the way in,
+and each block that holds a float operation checks a byte of the thread's state before its first one, setting them out of
+line. A block's knowledge ends at a fill: what ran outside the JIT may have entered it again.
+
+diff --git a/FEXCore/Scripts/json_ir_generator.py b/FEXCore/Scripts/json_ir_generator.py
+index 4678ddd86..d50d81bc3 100755
+--- a/FEXCore/Scripts/json_ir_generator.py
++++ b/FEXCore/Scripts/json_ir_generator.py
+@@ -390,6 +390,40 @@ def print_ir_structs(defines):
+     output_file.write("#undef IROP_STRUCTS\n")
+     output_file.write("#endif\n\n")
+ 
++# Whether an op's host code depends on FPCR's NEP and AH bits: every float instruction does (a NaN's sign, denormals, the
++# upper part of a scalar result), integer ones, moves, loads and stores do not. An op this does not know counts as one that
++# does: that costs a check, the reverse a wrong result.
++FloatModeFreeClasses = {"Misc", "Branch", "Moves", "StaticRA", "Memory", "Atomic", "ALU", "Crypto", "Backend"}
++FloatModeOpsInFreeClasses = {"PushRoundingMode", "NZCVSelectV", "Select", "Float_ToGPR_S", "Float_ToGPR_ZS", "FCmp"}
++FloatModeFreeOps = set("""
++    VMov VectorImm LoadNamedVectorConstant LoadNamedVectorIndexedConstant VNeg VNot VAbs VPopcount VAddV VUMinV
++    VUMaxV VCMPEQZ VCMPGTZ VCMPLTZ VDupElement VShlI VUShrI VSShrI VUShrNI VUShrNI2 VRSHRN VRSHRNPair VSXTL VSXTL2
++    VSSHLL VSSHLL2 VUXTL VUSHLL VUSHLL2 VUXTL2 VUQXTN VUQXTN2 VUQXTNPair VSQXTN VSQXTN2 VSQXTNPair VSQXTUN VSQXTUN2
++    VSQXTUNPair VSRSHR VSQSHL VRev32 VRev64 VAdd VSub VAnd VAndn VOrn VOr VXor VXar VUQAdd VUQSub VSQAdd VSQSub
++    VAddP VURAvg VUMin VUMax VSMin VSMax VZip VZip2 VUnZip VUnZip2 VTrn VTrn2 VMul VUMull VSMull VUMull2 VSMull2
++    VUDot4 VUDot2 VUSDot4 VSDot4 VSDot2 VUAddLP VSAddLP VUAdALP VSAdALP VUMulH VSMulH VUABDL VUABDL2 VUShl VUShr
++    VSShr VUShlS VUShrS VSShrS VUShrSWide VSShrSWide VUShlSWide VInsElement VInsGPR VExtr VCMPEQ VCMPGT VUCMPGT
++    VTBL1 VTBL2 VTBX1 VBSL VPCMPESTRX VPCMPISTRX VBlendImm VCastFromGPR VDupFromGPR VLoadTwoGPRs
++""".split())
++
++def needs_float_mode(op):
++    if op.OpClass in FloatModeFreeClasses:
++        return op.Name in FloatModeOpsInFreeClasses
++    return op.Name not in FloatModeFreeOps
++
++def print_ir_float_mode():
++    for name in FloatModeOpsInFreeClasses | FloatModeFreeOps:
++        if name not in IROpNameSet:
++            ExitError(f"No op {name} for the float mode")
++
++    output_file.write("#ifdef IROP_FLOATMODE_IMPL\n")
++    output_file.write("constexpr std::array<bool, OP_LAST + 1> IRNeedsFloatMode = {\n")
++    for op in IROps:
++        output_file.write("\t{}, // {}\n".format("true" if op.Name != "Last" and needs_float_mode(op) else "false", op.Name))
++    output_file.write("};\n")
++    output_file.write("#undef IROP_FLOATMODE_IMPL\n")
++    output_file.write("#endif\n\n")
++
+ # Print out const expression to calculate IR Op sizes
+ def print_ir_sizes():
+     output_file.write("#ifdef IROP_SIZES\n")
+@@ -877,6 +911,7 @@ output_file = open(output_filename, "w")
+ print_enums(enums)
+ print_ir_structs(defines)
+ print_ir_sizes()
++print_ir_float_mode()
+ print_ir_reg_classes()
+ print_ir_getname()
+ print_ir_getraargs()
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 6bd89a1e5..7b981c1e7 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -639,6 +639,15 @@
+           "Can be dangerous due to aligned loadstores through the same code now become non-atomic."
+         ]
+       },
++      "LazyFloatMode": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "With FEAT_AFP, sets FPCR's NEP and AH bits at the first x86 float instruction instead of at each entry to the JIT.",
++          "A call between x86 and native ARM64EC code with no float instruction on the way then writes FPCR not at all."
++        ]
++      },
+       "StrictInProcessSplitLocks": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index cce4d5113..24eea40d0 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -371,6 +371,7 @@ public:
+     FEX_CONFIG_OPT(SmallTSCScale, SMALLTSCSCALE);
+     FEX_CONFIG_OPT(SoftwareRNG, SOFTWARERNG);
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
++    FEX_CONFIG_OPT(LazyFloatMode, LAZYFLOATMODE);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+   } Config;
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 09828be17..9176b5584 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -634,9 +634,13 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
+   }
+ }
+ 
++bool Arm64Emitter::LazyFloatMode() const {
++  return EmitterCTX->HostFeatures.SupportsAFP && EmitterCTX->Config.LazyFloatMode();
++}
++
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (EmitterCTX->HostFeatures.SupportsAFP && Options.SetFPCR) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+@@ -646,9 +650,16 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
+     //
+     // Additional interesting AFP bits:
+     // FIZ(0): Flush Inputs to Zero
+-    orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
+-        (1U << 2) |   // NEP
+-          (1U << 1)); // AH
++    if (LazyFloatMode()) {
++      // Only if they were set before the spill. Writing the value that is already there is cheap.
++      ldrb(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, FloatMode));
++      orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
++      FloatModeKnown = false;
++    } else {
++      orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
++          (1U << 2) |   // NEP
++            (1U << 1)); // AH
++    }
+ 
+     if (Options.SetFIZ) {
+       // Insert MXCSR.DAZ in to FIZ
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 02d22e149..a0d6bc9ca 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -138,6 +138,9 @@ protected:
+     // supports FEAT_AFP.
+     bool SetFIZ {};
+ 
++    // Whether or not to touch FPCR at all.
++    bool SetFPCR {true};
++
+     // Whether or not FillSpecialRegs should load our SVE predicate temporaries
+     // with certain canned values that accelerate some operations. Will (obviously)
+     // not load predicates, even if set to true, on host systems that do not support SVE.
+@@ -145,6 +148,13 @@ protected:
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
++  // Whether FPCR's NEP and AH bits are set by the first float operation of a block instead of on each entry to the JIT.
++  bool LazyFloatMode() const;
++
++  // LazyFloatMode: true while the code being emitted can only be reached with the bits set.
++  // Calls out of the JIT forget it: what runs there may enter the JIT again and leave with the bits clear.
++  bool FloatModeKnown {};
++
+   // Correlate an ARM register back to an x86 register index.
+   // Returning REG_INVALID if there was no mapping.
+   FEXCore::X86State::X86Reg GetX86RegRelationToARMReg(ARMEmitter::Register Reg);
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index c61b4a651..47490404f 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -122,7 +122,11 @@ void Dispatcher::EmitDispatcher() {
+ 
+   ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+ 
+-  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
++  if (LazyFloatMode()) {
++    // Native code runs with NEP and AH clear, and they stay so until the first float operation.
++    strb(ARMEmitter::WReg::zr, STATE_PTR(CpuStateFrame, State.FloatMode));
++  }
++  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetFPCR = !LazyFloatMode(), .SetPredRegs = true});
+ 
+   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+   // using the call-ret stack to avoid unbalancing it.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 20b983aec..0055b670e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -45,6 +45,11 @@ $end_info$
+ #include <FEXHeaderUtils/Syscalls.h>
+ #endif
+ 
++namespace FEXCore::IR {
++#define IROP_FLOATMODE_IMPL
++#include <FEXCore/IR/IRDefines.inc>
++} // namespace FEXCore::IR
++
+ namespace {
+ #ifndef _WIN32
+ 
+@@ -776,6 +781,36 @@ void Arm64JITCore::EmitTFCheck() {
+   (void)Bind(&l_TFUnset);
+ }
+ 
++bool Arm64JITCore::NeedsFloatMode(const IR::IROp_Header* IROp) const {
++  if (IROp->Op == IR::OP_SELECT) {
++    // A float op only when it compares floats.
++    return !IsGPR(IROp->C<IR::IROp_Select>()->Cmp1);
++  }
++  return IR::IRNeedsFloatMode[IROp->Op];
++}
++
++void Arm64JITCore::EmitFloatModeCheck() {
++  // Neither this nor the stub may touch NZCV, which is live between ops.
++  auto& Pending = PendingFloatModeStubs.emplace_back();
++  ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, FloatMode));
++  cbz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &Pending.Stub);
++  BindOrRestart(&Pending.Return);
++  FloatModeKnown = true;
++}
++
++void Arm64JITCore::EmitFloatModeStubs() {
++  for (auto& Pending : PendingFloatModeStubs) {
++    BindOrRestart(&Pending.Stub);
++    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++    movz(ARMEmitter::Size::i32Bit, TMP2, FEXCore::Core::CPUState::FPCR_FLOAT_MODE);
++    orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
++    // FPCR before the state: a signal between the two finds zero, which claims nothing.
++    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++    strb(TMP2.W(), STATE, offsetof(FEXCore::Core::CPUState, FloatMode));
++    b_OrRestart(&Pending.Return);
++  }
++}
++
+ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+     // Trigger a fault if there are any pending interrupts
+@@ -886,6 +921,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  PendingFloatModeStubs.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -941,6 +977,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
++  const bool UsesLazyFloatMode = LazyFloatMode();
+ 
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+@@ -992,7 +1029,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       BindOrRestart(Target);
+     }
+ 
++    // Another block, or native code by way of an entrypoint, may have come here with the mode clear.
++    FloatModeKnown = false;
++
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      if (UsesLazyFloatMode && !FloatModeKnown && NeedsFloatMode(IROp)) {
++        EmitFloatModeCheck();
++      }
++
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1018,6 +1062,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  EmitFloatModeStubs();
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 7bb682eba..2b85cd5ec 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -115,6 +115,18 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // LazyFloatMode: the out of line part of a block's check, which sets FPCR's bits and returns.
++  struct PendingFloatModeStub {
++    ARMEmitter::ForwardLabel Stub;
++    ARMEmitter::BackwardLabel Return;
++  };
++  fextl::vector<PendingFloatModeStub> PendingFloatModeStubs;
++
++  [[nodiscard]]
++  bool NeedsFloatMode(const IR::IROp_Header* IROp) const;
++  void EmitFloatModeCheck();
++  void EmitFloatModeStubs();
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 65778c9a9..ccfa915b9 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -220,7 +220,12 @@ struct alignas(64) CPUState {
+   uint16_t FCW {0x37F};
+   uint8_t AbridgedFTW {};
+ 
+-  uint8_t _pad2[5];
++  // LazyFloatMode: FPCR's NEP and AH bits as the JIT wants them, FPCR_FLOAT_MODE once x86 float code has run since the last
++  // entry from native code, else zero. Nonzero implies that the bits are set in FPCR while JIT code runs. Zero implies nothing.
++  static constexpr uint8_t FPCR_FLOAT_MODE = (1U << 2) | (1U << 1);
++  uint8_t FloatMode {};
++
++  uint8_t _pad2[4];
+   uint64_t FIP {};
+ 
+   // Debug registers 0-3 are addresses.
