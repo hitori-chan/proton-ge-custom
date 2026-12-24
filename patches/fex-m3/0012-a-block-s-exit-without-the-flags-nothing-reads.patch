@@ -1,0 +1,1120 @@
+FEXCore: a block's exit without the flags nothing reads
+
+x86 writes its six status flags with nearly each operation, and a translated block had to leave all of them right at its end, as what
+follows was not known. LazyExitFlags, off by default, looks:
+
+- An exit to a known address, with DiskCacheExactImages: the code there is read, up to 16 instructions on and through direct calls and
+  jumps (FlagLookAhead.h). The flags it writes before it reads them are not made. What the bytes do not settle counts as read. The pages
+  that were looked at are the block's too, so a write there drops it, and only code that is not writable in place is looked at. The disk
+  cache stores what was read and looks again at each load.
+- A return, with ShortCalls: after `add rsp, N` and pops the flags are that addition's, which no caller reads. A predicted return leaves
+  them out; one that misses makes them again from rsp, N and the pops. A call whose return point does read flags pushes its entry the
+  other way round, so that each return misses it and finds it there.
+
+Seen from outside: at a fault or a suspend after such an exit, before the target has written them, the context's flags are old ones, as
+they already are inside a block. While single-stepping nothing is left out.
+
+Host instructions a hundred x86 ones (four libraries, a static count): 152.1, 154.6, 166.2 and 176.6 with the three released switches,
+143.1, 144.4, 158.9 and 164.7 with this one too.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 4cba712c3..888f91666 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -657,6 +657,16 @@
+           "instruction, and a predicted return skips the suspend check that every other entry makes."
+         ]
+       },
++      "LazyExitFlags": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "A block's exit makes only the status flags that are read after it. With DiskCacheExactImages an exit to a known address",
++          "looks at the code there. With ShortCalls a return leaves out those of the stack pointer's last addition: a caller that",
++          "reads them marks the return address on the call-ret stack, and any return that is not predicted makes them."
++        ]
++      },
+       "LazyFloatMode": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 2392dbc7a..9eb6587cf 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -75,4 +75,8 @@ bool FEXCore::Context::ContextImpl::WantsShortCalls() const {
+          !FEXCore::Config::Get_ENABLECODECACHEVALIDATION();
+ }
+ 
++bool FEXCore::Context::ContextImpl::WantsLazyReturnFlags() const {
++  return Config.LazyExitFlags() && WantsShortCalls() && HostFeatures.SupportsFlagM;
++}
++
+ } // namespace FEXCore::Context
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index de97ed026..093985677 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -374,6 +374,7 @@ public:
+     FEX_CONFIG_OPT(StrictInProcessSplitLocks, STRICTINPROCESSSPLITLOCKS);
+     FEX_CONFIG_OPT(LazyFloatMode, LAZYFLOATMODE);
+     FEX_CONFIG_OPT(ShortCalls, SHORTCALLS);
++    FEX_CONFIG_OPT(LazyExitFlags, LAZYEXITFLAGS);
+     FEX_CONFIG_OPT(DiskCacheExactImages, DISKCACHEEXACTIMAGES);
+     FEX_CONFIG_OPT(MonoHacks, MONOHACKS);
+     FEX_CONFIG_OPT(JITFeatures, JITFEATURES);
+@@ -473,6 +474,9 @@ public:
+   // ShortCalls, where every block lives in a CodeBuffer: those that another cache maps have no index of their starts.
+   bool WantsShortCalls() const;
+ 
++  // LazyExitFlags' part for returns, which needs ShortCalls' code for those that miss.
++  bool WantsLazyReturnFlags() const;
++
+ protected:
+   void UpdateAtomicTSOEmulationConfig() {
+     if (SupportsHardwareTSO) {
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 619aee0f4..d81cee133 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -631,6 +631,7 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
+                                       Reloc.PatchableData.RegisterIndex, Emitter);
+       break;
+     }
++    case FEXCore::CPU::RelocationTypes::RELOC_GUEST_EXIT_FLAGS: break; // DiskCache::Lookup has checked it
+     default: ERROR_AND_DIE_FMT("Unknown packed relocation type {}", ToUnderlying((CPU::RelocationTypes)Reloc.Type));
+     }
+   }
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index aa69d7e6b..145785e99 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -574,7 +574,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     const auto& CodeBlocks = BlockInfo->Blocks;
+ 
+     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+-                                        AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
++                                        AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP, BlockInfo);
+ 
+     const auto GPRSize = Thread->OpDispatcher->GetGPROpSize();
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index b8f1dae8d..667a5bbe3 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -778,9 +778,8 @@ namespace DiskCache {
+     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
+     CodeHitData HitData;
+     uint32_t EntrySizeWithoutGuestCode = Entry.Size - Entry.GuestSize;
+-    HitData.Blob.resize(GuestPages.size() * sizeof(uint64_t) + EntrySizeWithoutGuestCode);
+-    memcpy(HitData.Blob.data(), GuestPages.data(), GuestPages.size() * sizeof(uint64_t));
+-    uint32_t BlobOffset = GuestPages.size() * sizeof(uint64_t);
++    HitData.Blob.resize(EntrySizeWithoutGuestCode);
++    uint32_t BlobOffset = 0;
+     bool FoundInLRU = false;
+     if (BlobRef && BlobRef->size() >= EntrySizeWithoutGuestCode) {
+       FoundInLRU = true;
+@@ -848,7 +847,22 @@ namespace DiskCache {
+                                                         Header.ThunkRelocCount};
+     BlobOffset += Header.ThunkRelocCount * sizeof(BlobThunkRelocation);
+ 
+-    HitData.GuestPages = {reinterpret_cast<uint64_t*>(HitData.Blob.data()), GuestPages.size()};
++    // An exit that left out flags is right only while the code at its target still settles them, whatever wrote there since
++    for (const auto& Reloc : SmallRelocs) {
++      if (Reloc.Type != uint8_t(CPU::RelocationTypes::RELOC_GUEST_EXIT_FLAGS)) {
++        continue;
++      }
++      const auto Ahead = Thread->FrontendDecoder->LookAhead(GuestRIP + Reloc.ExitFlags.GuestRIP);
++      if (Ahead.Read & ~Reloc.ExitFlags.FlagsRead) {
++        return std::nullopt;
++      }
++      for (uint32_t i = 0; i < Ahead.NumPages; ++i) {
++        if (std::ranges::find(GuestPages, Ahead.Pages[i]) == GuestPages.end()) {
++          GuestPages.push_back(Ahead.Pages[i]);
++        }
++      }
++    }
++    HitData.GuestPages = std::move(GuestPages);
+ 
+     for (auto& EntryPointRip : HitData.EntryPointRIPs) {
+       EntryPointRip += GuestRIP;
+@@ -1020,6 +1034,7 @@ namespace DiskCache {
+         SmallRelocCount++;
+       }
+     }
++    SmallRelocCount += DecodedBlockInfo->ExitTargets.size();
+ 
+     const uint32_t EntryPointCount = (uint32_t)CompiledCode.EntryPoints.size();
+ 
+@@ -1122,6 +1137,14 @@ namespace DiskCache {
+       }
+     }
+ 
++    for (const auto& Exit : DecodedBlockInfo->ExitTargets) {
++      BlobSmallRelocation SmallReloc = {};
++      SmallReloc.Type = uint8_t(CPU::RelocationTypes::RELOC_GUEST_EXIT_FLAGS);
++      SmallReloc.ExitFlags.FlagsRead = Exit.FlagsRead;
++      SmallReloc.ExitFlags.GuestRIP = Exit.RIP - GuestRIP;
++      SmallRelocs[SmallIdx++] = SmallReloc;
++    }
++
+     fextl::vector<uint32_t> ExactGuestCodeExtents;
+     uint64_t CurStartExtent = 0, CurEndExtent = 0;
+     const Frontend::Decoder::DecodedBlocks* LastBlock = nullptr;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 318e4d465..85e0028da 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -104,6 +104,10 @@ namespace DiskCache {
+         uint8_t ValueSize;
+         uint32_t SiteOffset;
+       } PatchableData;
++      struct __attribute__((packed)) {
++        uint8_t FlagsRead; // at most, for the block to be right
++        uint64_t GuestRIP;
++      } ExitFlags;
+     };
+   };
+ 
+@@ -116,8 +120,8 @@ namespace DiskCache {
+ 
+   struct CodeHitData {
+     fextl::vector<uint8_t> Blob;
++    fextl::vector<uint64_t> GuestPages;
+     std::span<uint8_t> HostCode;
+-    std::span<const uint64_t> GuestPages;
+     std::span<uint64_t> EntryPointRIPs;
+     std::span<const uint32_t> EntryPointHostOffsets;
+ 
+@@ -256,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 54;
++  static constexpr uint16_t FormatVersion = 0x8000 | 55;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 47490404f..3c504911d 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -133,7 +133,17 @@ void Dispatcher::EmitDispatcher() {
+   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
+   // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
+   sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);
+-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  if (CTX->WantsLazyReturnFlags()) {
++    // An entry whose return point reads flags is the other way round. Native code leaves none in any case.
++    ARMEmitter::ForwardLabel Found;
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Found);
++    sub(ARMEmitter::Size::i64Bit, TMP2, EC_CALL_CHECKER_PC_REG, TMP2);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
++    sub(ARMEmitter::Size::i64Bit, TMP2, EC_CALL_CHECKER_PC_REG, TMP1);
++    (void)Bind(&Found);
++  } else {
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &LoopTop);
++  }
+ 
+   // If the entry at the TOS is for the target address, pop it and return to the JIT code
+   add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
+diff --git a/FEXCore/Source/Interface/Core/FlagLookAhead.h b/FEXCore/Source/Interface/Core/FlagLookAhead.h
+new file mode 100644
+index 000000000..3a0e9b0f3
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/FlagLookAhead.h
+@@ -0,0 +1,351 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++$info$
++tags: frontend|x86-meta-blocks
++desc: Which status flags x86 code may read before it writes them, from its bytes alone
++$end_info$
++*/
++#pragma once
++
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++
++namespace FEXCore::Frontend::FlagLookAhead {
++enum : uint8_t {
++  CF = 1U << 0,
++  PF = 1U << 1,
++  AF = 1U << 2,
++  ZF = 1U << 3,
++  SF = 1U << 4,
++  OF = 1U << 5,
++  ALL = CF | PF | AF | ZF | SF | OF,
++};
++
++constexpr uint32_t MAX_INST_SIZE = 15;
++#ifndef FLAG_LOOKAHEAD_DEPTH
++#define FLAG_LOOKAHEAD_DEPTH 16
++#endif
++constexpr uint32_t MAX_INSTS = FLAG_LOOKAHEAD_DEPTH;
++
++// What one instruction does. An instruction that may write a flag or leave it, or whose write is of no use here, writes nothing.
++struct Effect {
++  uint8_t Size {}; // 0: not known, nothing is said of the code from here on
++  uint8_t Read {};
++  uint8_t Write {};
++  bool Branch {}; // goes to RIP + Size + Displacement and nowhere else
++  int32_t Displacement {};
++};
++
++// The flags that condition CC (the low four bits of a jcc, setcc or cmovcc) tests
++constexpr uint8_t ConditionReads(uint8_t CC) {
++  constexpr std::array<uint8_t, 8> Reads {OF, CF, ZF, CF | ZF, SF, PF, SF | OF, ZF | SF | OF};
++  return Reads[(CC >> 1) & 7];
++}
++
++// Code holds at least MAX_INST_SIZE readable bytes.
++inline Effect Decode(const uint8_t* Code, bool Is64Bit) {
++  uint32_t At = 0;
++  bool OpSize16 = false, AddrSize = false, Rep = false, Repne = false, Lock = false;
++  uint8_t REX = 0;
++
++  for (;; ++At) {
++    if (At == 5) {
++      return {}; // more prefixes than any compiler writes
++    }
++    const uint8_t Byte = Code[At];
++    if (Byte == 0x66) {
++      OpSize16 = true;
++    } else if (Byte == 0x67) {
++      AddrSize = true;
++    } else if (Byte == 0xF2) {
++      Repne = true;
++    } else if (Byte == 0xF3) {
++      Rep = true;
++    } else if (Byte == 0xF0) {
++      Lock = true;
++    } else if (!(Byte == 0x2E || Byte == 0x36 || Byte == 0x3E || Byte == 0x26 || Byte == 0x64 || Byte == 0x65)) {
++      break;
++    }
++  }
++  if (AddrSize && !Is64Bit) {
++    return {}; // 16-bit addressing has its own ModRM forms
++  }
++  if (Is64Bit && (Code[At] & 0xF0) == 0x40) {
++    REX = Code[At++];
++  }
++
++  const bool Wide = REX & 8;
++  const uint8_t ImmZ = OpSize16 && !Wide ? 2 : 4;
++  uint32_t ModRMSize = 0;
++  uint8_t Reg = 0;
++  bool Memory = false;
++
++  const auto ReadModRM = [&] {
++    const uint8_t ModRM = Code[At];
++    const uint8_t Mod = ModRM >> 6, RM = ModRM & 7;
++    Reg = (ModRM >> 3) & 7;
++    ModRMSize = 1;
++    Memory = Mod != 3;
++    if (Mod == 3) {
++      return;
++    }
++    if (RM == 4) {
++      ++ModRMSize;
++      if (Mod == 0 && (Code[At + 1] & 7) == 5) {
++        ModRMSize += 4;
++      }
++    } else if (Mod == 0 && RM == 5) {
++      ModRMSize += 4;
++    }
++    ModRMSize += Mod == 1 ? 1 : Mod == 2 ? 4 : 0;
++  };
++  // At is past the opcode; every size below is under MAX_INST_SIZE with the five prefixes at most, else it is refused
++  const auto Is = [&](uint32_t ImmSize, uint8_t Read, uint8_t Write) -> Effect {
++    const uint32_t Size = At + ModRMSize + ImmSize;
++    const bool Invalid = Size > MAX_INST_SIZE || (Lock && !(Memory && Write)); // LOCK is for memory that is read and written
++    return Invalid ? Effect {} : Effect {.Size = static_cast<uint8_t>(Size), .Read = Read, .Write = Write};
++  };
++  // the low half of the eight arithmetic operations' numbers: add, or, adc, sbb, and, sub, xor, cmp
++  const auto Arithmetic = [&](uint32_t Operation, uint32_t ImmSize) {
++    return Is(ImmSize, Operation == 2 || Operation == 3 ? CF : 0, ALL);
++  };
++  const auto Shift = [&](uint32_t ImmSize, uint32_t Count) {
++    Count &= Wide ? 63 : 31;
++    if (Reg >= 4) {
++      return Is(ImmSize, 0, Count ? ALL : 0);
++    }
++    return Is(ImmSize, Reg >= 2 ? CF : 0, 0); // rcl and rcr take the carry in
++  };
++  // SSE's and AVX's opcodes of the 0F map: moves and arithmetic, but for the compares into the flags
++  const auto Vector = [&](uint8_t Op) -> Effect {
++    if ((Op >= 0x10 && Op <= 0x17) || (Op >= 0x28 && Op <= 0x2D) || (Op >= 0x50 && Op <= 0x6F) || (Op >= 0x74 && Op <= 0x76) ||
++        (Op >= 0x7C && Op <= 0x7F) || (Op >= 0xD0 && Op <= 0xFE)) {
++      ReadModRM();
++      return Is(0, 0, 0);
++    }
++    if (Op == 0x2E || Op == 0x2F) {
++      ReadModRM();
++      return Rep || Repne ? Effect {} : Is(0, 0, ALL);
++    }
++    if ((Op >= 0x70 && Op <= 0x73) || Op == 0xC2 || Op == 0xC4 || Op == 0xC5 || Op == 0xC6) {
++      ReadModRM();
++      return Is(1, 0, 0);
++    }
++    return {};
++  };
++
++  uint8_t Op = Code[At++];
++
++  if (Is64Bit && (Op == 0xC4 || Op == 0xC5)) {
++    if (REX || OpSize16 || Rep || Repne) {
++      return {};
++    }
++    if (Op == 0xC4) {
++      if ((Code[At++] & 0x1F) != 1) {
++        return {};
++      }
++    }
++    const uint8_t PP = Code[At++] & 3;
++    Rep = PP == 2;
++    Repne = PP == 3;
++    Op = Code[At++];
++    return Op == 0x77 ? Is(0, 0, 0) : Vector(Op);
++  }
++
++  if (Op == 0x0F) {
++    Op = Code[At++];
++    switch (Op) {
++    case 0x31: // rdtsc
++    case 0xA2: // cpuid
++    case 0xC8 ... 0xCF: return Is(0, 0, 0); // bswap
++    case 0x0D:
++    case 0x18 ... 0x1F: // prefetches, nops
++    case 0xA5:          // shld, shrd by cl
++    case 0xAD:
++    case 0xB6: // movzx, movsx
++    case 0xB7:
++    case 0xBC: // bsf, tzcnt, bsr, lzcnt
++    case 0xBD:
++    case 0xBE:
++    case 0xBF:
++    case 0xC3: ReadModRM(); return Is(0, 0, 0);                   // movnti
++    case 0xB8: ReadModRM(); return Rep ? Is(0, 0, 0) : Effect {}; // popcnt
++    case 0x40 ... 0x4F:                                           // cmovcc
++    case 0x90 ... 0x9F: ReadModRM(); return Is(0, ConditionReads(Op), 0); // setcc
++    case 0x80 ... 0x8F: return {.Size = 0, .Read = ConditionReads(Op)};
++    case 0xA4: // shld, shrd
++    case 0xAC: ReadModRM(); return Is(1, 0, !OpSize16 && (Code[At + ModRMSize] & (Wide ? 63 : 31)) ? ALL : 0);
++    case 0xA3: // bt, bts, btr, btc
++    case 0xAB:
++    case 0xB3:
++    case 0xBB: ReadModRM(); return Is(0, 0, CF);
++    case 0xBA: ReadModRM(); return Reg >= 4 ? Is(1, 0, CF) : Effect {};
++    case 0xAF:
++    case 0xC0:
++    case 0xC1: ReadModRM(); return Is(0, 0, ALL); // imul, xadd
++    case 0xB0: // cmpxchg
++    case 0xB1: ReadModRM(); return Memory ? Is(0, 0, ALL) : Effect {};
++    case 0x38: {
++      Op = Code[At++];
++      ReadModRM();
++      if (Op == 0x17) {
++        return OpSize16 ? Is(0, 0, ALL) : Effect {}; // ptest
++      }
++      const bool Plain = Op <= 0x0B || Op == 0x10 || Op == 0x14 || Op == 0x15 || (Op >= 0x1C && Op <= 0x1E) || (Op >= 0x20 && Op <= 0x25) ||
++                         (Op >= 0x28 && Op <= 0x2B) || (Op >= 0x30 && Op <= 0x41) || (Op >= 0xDB && Op <= 0xDF) || Op == 0xF0 || Op == 0xF1;
++      return Plain ? Is(0, 0, 0) : Effect {};
++    }
++    case 0x3A: {
++      Op = Code[At++];
++      ReadModRM();
++      const bool Plain = (Op >= 0x08 && Op <= 0x0F) || (Op >= 0x14 && Op <= 0x17) || (Op >= 0x20 && Op <= 0x22) ||
++                         (Op >= 0x40 && Op <= 0x42) || Op == 0x44 || Op == 0xDF;
++      return Plain ? Is(1, 0, 0) : Effect {};
++    }
++    default: return Vector(Op);
++    }
++  }
++
++  if (Op < 0x40) {
++    switch (Op & 7) {
++    case 0 ... 3: ReadModRM(); return Arithmetic(Op >> 3, 0);
++    case 4: return Arithmetic(Op >> 3, 1);
++    case 5: return Arithmetic(Op >> 3, ImmZ);
++    default: return {};
++    }
++  }
++
++  switch (Op) {
++  case 0x40 ... 0x4F: return Is64Bit ? Effect {} : Is(0, 0, ALL & ~CF); // inc, dec
++  case 0x50 ... 0x5F:                             // push, pop
++  case 0x90 ... 0x99:                             // nop, xchg, cbw, cwd
++  case 0xC9:                                      // leave
++  case 0xFC:                                      // cld, std
++  case 0xFD: return Is(0, 0, 0);
++  case 0x63: ReadModRM(); return Is64Bit ? Is(0, 0, 0) : Effect {}; // movsxd
++  case 0x68: return Is(ImmZ, 0, 0);                                 // push
++  case 0x6A: return Is(1, 0, 0);
++  case 0x69: ReadModRM(); return Is(ImmZ, 0, ALL); // imul
++  case 0x6B: ReadModRM(); return Is(1, 0, ALL);
++  case 0x70 ... 0x7F: return {.Size = 0, .Read = ConditionReads(Op)};
++  case 0x80:
++  case 0x83: ReadModRM(); return Arithmetic(Reg, 1);
++  case 0x81: ReadModRM(); return Arithmetic(Reg, ImmZ);
++  case 0x84: // test
++  case 0x85: ReadModRM(); return Is(0, 0, ALL);
++  case 0xA8: return Is(1, 0, ALL);
++  case 0xA9: return Is(ImmZ, 0, ALL);
++  case 0x86 ... 0x8B: ReadModRM(); return Is(0, 0, 0); // xchg, mov
++  case 0x8D: ReadModRM(); return Memory ? Is(0, 0, 0) : Effect {};
++  case 0x8F: ReadModRM(); return Reg == 0 ? Is(0, 0, 0) : Effect {}; // pop
++  case 0xA0 ... 0xA3: return Is(Is64Bit && !AddrSize ? 8 : 4, 0, 0);
++  case 0xB0 ... 0xB7: return Is(1, 0, 0);
++  case 0xB8 ... 0xBF: return Is(Wide ? 8 : ImmZ, 0, 0);
++  case 0xC0:
++  case 0xC1: ReadModRM(); return Shift(1, Code[At + ModRMSize]);
++  case 0xD0:
++  case 0xD1: ReadModRM(); return Shift(0, 1);
++  case 0xD2:
++  case 0xD3: ReadModRM(); return Shift(0, 0);
++  case 0xC6: ReadModRM(); return Reg == 0 ? Is(1, 0, 0) : Effect {}; // mov
++  case 0xC7: ReadModRM(); return Reg == 0 ? Is(ImmZ, 0, 0) : Effect {};
++  case 0xD8: // x87, but for the moves on and the compares into the flags
++  case 0xD9:
++  case 0xDC ... 0xDE: ReadModRM(); return Is(0, 0, 0);
++  case 0xE8: // call, jmp
++  case 0xE9: {
++    if (OpSize16) {
++      return {};
++    }
++    auto Jump = Is(4, 0, 0);
++    Jump.Branch = Jump.Size;
++    memcpy(&Jump.Displacement, &Code[At], sizeof(Jump.Displacement));
++    return Jump;
++  }
++  case 0xEB: {
++    auto Jump = Is(1, 0, 0);
++    Jump.Branch = !OpSize16;
++    Jump.Displacement = static_cast<int8_t>(Code[At]);
++    return OpSize16 ? Effect {} : Jump;
++  }
++  case 0xF5: return Is(0, CF, CF); // cmc
++  case 0xF8:                       // clc, stc
++  case 0xF9: return Is(0, 0, CF);
++  case 0xF6:
++  case 0xF7:
++    ReadModRM();
++    switch (Reg) {
++    case 0:
++    case 1: return Is(Op == 0xF6 ? 1 : ImmZ, 0, ALL); // test
++    case 3:                                           // neg, mul, imul
++    case 4:
++    case 5: return Is(0, 0, ALL);
++    default: return Is(0, 0, 0); // not, div, idiv
++    }
++  case 0xFE: ReadModRM(); return Reg <= 1 ? Is(0, 0, ALL & ~CF) : Effect {};
++  case 0xFF: ReadModRM(); return Reg <= 1 ? Is(0, 0, ALL & ~CF) : Reg == 6 ? Is(0, 0, 0) : Effect {};
++  default: return {};
++  }
++}
++
++struct Result {
++  uint8_t Read {ALL};
++  // the pages that hold the bytes read
++  uint8_t NumPages {};
++  std::array<uint64_t, 8> Pages {};
++};
++
++/**
++ * The flags that the code at RIP may read before it writes them. It lies in [Base, End), Code points to Base's byte, and direct calls and
++ * jumps inside of the range are followed. What the bytes do not settle counts as read.
++ */
++inline Result Scan(const uint8_t* Code, uint64_t Base, uint64_t End, uint64_t RIP, bool Is64Bit) {
++  constexpr uint64_t PAGE_MASK = ~0xFFFULL;
++  Result Res {};
++  uint8_t Open = ALL, Read = 0;
++
++  const auto AddPage = [&Res](uint64_t Page) {
++    for (uint32_t i = 0; i < Res.NumPages; ++i) {
++      if (Res.Pages[i] == Page) {
++        return true;
++      }
++    }
++    if (Res.NumPages == Res.Pages.size()) {
++      return false;
++    }
++    Res.Pages[Res.NumPages++] = Page;
++    return true;
++  };
++
++  for (uint32_t i = 0; i < MAX_INSTS && Open; ++i) {
++    if (RIP < Base || RIP >= End || End - RIP < MAX_INST_SIZE) {
++      break;
++    }
++    const auto Inst = Decode(Code + (RIP - Base), Is64Bit);
++    // a refused instruction's bytes count too: others there could change what is said
++    if (!AddPage(RIP & PAGE_MASK) || !AddPage((RIP + MAX_INST_SIZE - 1) & PAGE_MASK)) {
++      break;
++    }
++    Read |= Inst.Read & Open;
++    Open &= ~(Inst.Read | Inst.Write);
++    if (!Inst.Size) {
++      break;
++    }
++    RIP += Inst.Size;
++    if (Inst.Branch) {
++      RIP += static_cast<int64_t>(Inst.Displacement);
++      if (!Is64Bit) {
++        RIP &= 0xFFFFFFFFULL;
++      }
++    }
++  }
++
++  Res.Read = Read | Open;
++  if (Res.Read & AF) {
++    Res.Read |= PF; // AF's stored form is completed by PF's
++  }
++  return Res;
++}
++} // namespace FEXCore::Frontend::FlagLookAhead
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 9f96e65cf..c1be8520c 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -71,6 +71,7 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
+   : Thread {Thread}
+   , CTX {static_cast<FEXCore::Context::ContextImpl*>(Thread->CTX)}
+   , ExactImages {CTX->WantsExactImages()}
++  , LazyReturnFlags {CTX->WantsLazyReturnFlags()}
+   , PoolObject {CTX->FrontendAllocator, sizeof(FEXCore::X86Tables::DecodedInst) * DefaultDecodedBufferSize} {
+ 
+   FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
+@@ -1591,6 +1592,110 @@ void Decoder::PruneInlinedBranchDataMasks() {
+   }
+ }
+ 
++FlagLookAhead::Result Decoder::LookAhead(uint64_t RIP) {
++  if (!CTX->Config.LazyExitFlags() || RIP < ExactImageBegin || RIP >= ExactImageEnd) {
++    return {};
++  }
++#ifdef ARCHITECTURE_arm64ec
++  if (RtlIsEcCode(RIP)) {
++    return {};
++  }
++#endif
++  // Code that may be written in place would drop this block with each write near its target
++  if (CheckRangeExecutable(RIP, 1) != 1 || ExecutableRangeWritable) {
++    return {};
++  }
++  const uint64_t Base = std::max(ExecutableRangeBase, ExactImageBegin);
++  return FlagLookAhead::Scan(reinterpret_cast<const uint8_t*>(Base), Base, std::min(ExecutableRangeEnd, ExactImageEnd), RIP, BlockInfo.Is64BitMode);
++}
++
++void Decoder::LookAheadAtExits() {
++  // While single-stepping, each instruction's flags are seen
++  if (!CTX->Config.LazyExitFlags() || !ExactImageEnd || MaxInst == 1 || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
++    return;
++  }
++
++  const auto Add = [this](uint64_t RIP) {
++    if (!BlockInfo.Is64BitMode) {
++      RIP &= 0xFFFFFFFFULL;
++    }
++    if (std::ranges::binary_search(BlockInfo.Blocks, RIP, std::less {}, &DecodedBlocks::Entry) ||
++        std::ranges::find(BlockInfo.ExitTargets, RIP, &DecodedBlockInformation::ExitTarget::RIP) != BlockInfo.ExitTargets.end()) {
++      return;
++    }
++    const auto Ahead = LookAhead(RIP);
++    if (Ahead.Read == FlagLookAhead::ALL) {
++      return;
++    }
++    BlockInfo.ExitTargets.push_back({RIP, Ahead.Read});
++    BlockInfo.CodePages.insert(Ahead.Pages.begin(), Ahead.Pages.begin() + Ahead.NumPages);
++  };
++
++  for (const auto& Block : BlockInfo.Blocks) {
++    if (Block.BlockStatus != DecodedBlockStatus::SUCCESS || !Block.NumInstructions) {
++      continue;
++    }
++    const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
++    const uint64_t Next = Last.PC + Last.InstSize;
++    const bool SetsRIP = Last.TableInfo->Flags & InstFlags::FLAGS_SETS_RIP;
++    if (!SetsRIP) {
++      if (!(Last.TableInfo->Flags & InstFlags::FLAGS_BLOCK_END)) {
++        Add(Next);
++      }
++      continue;
++    }
++    if (!Last.Src[0].IsLiteral()) {
++      continue;
++    }
++    switch (Last.OP) {
++    case 0x70 ... 0x7F:
++    case 0x80 ... 0x8F: Add(Next); [[fallthrough]];
++    case 0xE8:
++    case 0xE9:
++    case 0xEB: Add(Next + Last.Src[0].Literal()); break;
++    default: break;
++    }
++  }
++}
++
++void Decoder::FindStackAdds() {
++  if (!LazyReturnFlags) {
++    return;
++  }
++
++  const int64_t SlotSize = BlockInfo.Is64BitMode ? 8 : 4;
++  for (const auto& Block : BlockInfo.Blocks) {
++    if (Block.BlockStatus != DecodedBlockStatus::SUCCESS || Block.NumInstructions < 2) {
++      continue;
++    }
++    const auto* Inst = &Block.DecodedInstructions[Block.NumInstructions - 1];
++    if (Inst->TableInfo->OpcodeDispatcher.OpDispatch != &IR::OpDispatchBuilder::RETOp) {
++      continue;
++    }
++    const uint64_t RIP = Inst->PC;
++    int64_t Moved = SlotSize + (Inst->OP == 0xC2 ? Inst->Src[0].Literal() & 0xFFFF : 0);
++
++    while (Inst != Block.DecodedInstructions) {
++      --Inst;
++      if (Inst->Flags & (DecodeFlags::FLAG_OPERAND_SIZE | DecodeFlags::FLAG_LOCK) || !Inst->Dest.IsGPR()) {
++        break;
++      }
++      const bool ToStackPointer = Inst->Dest.Data.GPR.GPR == X86State::REG_RSP;
++      if (!ToStackPointer && Inst->TableInfo->OpcodeDispatcher.OpDispatch == &IR::OpDispatchBuilder::POPOp) {
++        Moved += SlotSize;
++        continue;
++      }
++      // 83 C4 ib, 81 C4 id
++      const bool Wide = !BlockInfo.Is64BitMode || Inst->Flags & DecodeFlags::FLAG_REX_WIDENING;
++      if (ToStackPointer && Wide && (Inst->OPRaw == 0x81 || Inst->OPRaw == 0x83) && Inst->ModRM == 0xC4 && Inst->Src[1].IsLiteral()) {
++        const int64_t Added = static_cast<int32_t>(Inst->Src[1].Literal());
++        BlockInfo.StackAdds.push_back({RIP, Added, Moved + Added});
++      }
++      break;
++    }
++  }
++}
++
+ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   // counter-intuitively, the masks are also needed for lookup on anon prefix decodes, not just stores
+   bool WantsDataMasks = CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache();
+@@ -1809,6 +1914,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+   if (WantsDataMasks) {
+     PruneInlinedBranchDataMasks();
+   }
++
++  LookAheadAtExits();
++  FindStackAdds();
+ }
+ 
+ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
+@@ -1835,6 +1943,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+ 
+   EntryPoint = PC;
+   BlockInfo.EntryPoints = {PC};
++  BlockInfo.ExitTargets.clear();
++  BlockInfo.StackAdds.clear();
+ 
+   TotalInstructions = 0;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 21948c1de..b6586d568 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ 
++#include "Interface/Core/FlagLookAhead.h"
+ #include "Interface/Core/X86Tables/X86Tables.h"
+ #include "Interface/IR/IR.h"
+ 
+@@ -11,6 +12,7 @@
+ #include <FEXCore/fextl/vector.h>
+ #include <FEXCore/fextl/robin_map.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -62,6 +64,31 @@ public:
+     fextl::vector<DecodedBlocks> Blocks;
+     fextl::set<uint64_t> EntryPoints;
+     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
++
++    // LazyExitFlags: the exits' targets whose code settles some flags. Those pages are in CodePages too.
++    struct ExitTarget final {
++      uint64_t RIP;
++      uint8_t FlagsRead; // FlagLookAhead's bits
++    };
++    fextl::vector<ExitTarget> ExitTargets;
++
++    // LazyExitFlags: a ret whose flags are those of `add rsp, Added`, with only pops in between
++    struct StackAdd final {
++      uint64_t RIP;
++      int64_t Added;
++      int64_t Moved; // what the stack pointer has gone up by after the ret, Added included. 0: none known
++    };
++    fextl::vector<StackAdd> StackAdds;
++
++    StackAdd StackAddBefore(uint64_t RIP) const {
++      const auto It = std::ranges::find(StackAdds, RIP, &StackAdd::RIP);
++      return It == StackAdds.end() ? StackAdd {} : *It;
++    }
++
++    uint8_t FlagsReadAt(uint64_t RIP) const {
++      const auto It = std::ranges::find(ExitTargets, RIP, &ExitTarget::RIP);
++      return It == ExitTargets.end() ? FlagLookAhead::ALL : It->FlagsRead;
++    }
+   };
+ 
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+@@ -77,6 +104,9 @@ public:
+   // Whether guest memory still holds the bytes that the last decode read. Known only for an image's code with DiskCacheExactImages, else true.
+   bool DecodedBytesUnchanged() const;
+ 
++  // The flags that the code at RIP may read before it writes them, all of them unless it lies in the entry point's image
++  FlagLookAhead::Result LookAhead(uint64_t RIP);
++
+   uint64_t DecodedMinAddress {};
+   uint64_t DecodedMaxAddress {~0ULL};
+ 
+@@ -108,6 +138,7 @@ private:
+   FEXCore::Core::InternalThreadState* Thread;
+   FEXCore::Context::ContextImpl* CTX;
+   const bool ExactImages;
++  const bool LazyReturnFlags;
+ 
+   FEX_CONFIG_OPT(EnableCodeCacheValidation, ENABLECODECACHEVALIDATION);
+ 
+@@ -122,6 +153,8 @@ private:
+ 
+   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
+   void PruneInlinedBranchDataMasks();
++  void LookAheadAtExits();
++  void FindStackAdds();
+ 
+   // Check for the number of bytes that are able to be decoded as executable
+   // Size: Returns Size if able to decode all bytes.
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 5aeadd075..381ac8ee2 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -46,6 +46,17 @@ DEF_OP(CallbackReturn) {
+   ret();
+ }
+ 
++void Arm64JITCore::PushCallRetEntry(const IR::IROp_ExitFunction* Op, ARMEmitter::ForwardLabel* Return) {
++  const auto GuestAddress = GetReg(Op->CallReturnAddress).X();
++  PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
++  (void)adr(TMP1, Return);
++  if (LazyReturnFlags && Op->ReturnReadsFlags) {
++    stp<ARMEmitter::IndexType::PRE>(TMP1, GuestAddress, REG_CALLRET_SP, -0x10);
++  } else {
++    stp<ARMEmitter::IndexType::PRE>(GuestAddress, TMP1, REG_CALLRET_SP, -0x10);
++  }
++}
++
+ DEF_OP(ExitFunction) {
+   auto Op = IROp->C<IR::IROp_ExitFunction>();
+ 
+@@ -170,10 +181,7 @@ DEF_OP(ExitFunction) {
+       ARMEmitter::ForwardLabel l_CallReturn;
+       if (Op->Hint == IR::BranchHint::Call) {
+         if (!Op->CallReturnBlock.IsInvalid()) {
+-          auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-          PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-          (void)adr(TMP1, &l_CallReturn);
+-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++          PushCallRetEntry(Op, &l_CallReturn);
+         } else {
+           stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+         }
+@@ -214,10 +222,12 @@ DEF_OP(ExitFunction) {
+     if (ShortCalls) {
+       // The usual way goes straight on. The rest is in EmitLookupMisses(), one for all of a unit's returns by the same register.
+       const bool Return = Op->Hint == IR::BranchHint::Return;
+-      auto Pending = std::ranges::find_if(PendingLookups, [&](const PendingLookup& It) { return Return && It.Return && It.RipReg == RipReg; });
++      auto Pending = std::ranges::find_if(PendingLookups, [&](const PendingLookup& It) {
++        return Return && It.Return && It.RipReg == RipReg && It.StackAdded == Op->StackAdded && It.StackMoved == Op->StackMoved;
++      });
+       if (Pending == PendingLookups.end()) {
+         const uint64_t GuestEntryOffset = DebugData->GuestOpcodes.empty() ? 0 : DebugData->GuestOpcodes.back().GuestEntryOffset;
+-        PendingLookups.push_back({{}, {}, RipReg, GuestEntryOffset, Return});
++        PendingLookups.push_back({{}, {}, RipReg, GuestEntryOffset, Return, Op->StackAdded, Op->StackMoved});
+         Pending = std::prev(PendingLookups.end());
+       }
+       cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Pending->Miss);
+@@ -235,10 +245,7 @@ DEF_OP(ExitFunction) {
+     if (Op->Hint == IR::BranchHint::Call) {
+       ARMEmitter::ForwardLabel l_CallReturn;
+       if (!Op->CallReturnBlock.IsInvalid()) {
+-        auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+-        PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+-        (void)adr(TMP1, &l_CallReturn);
+-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++        PushCallRetEntry(Op, &l_CallReturn);
+       } else {
+         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+       }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index b5e9b17ff..0a4aeba0f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -639,6 +639,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   , CTX {ctx}
+   , ExactImages {ctx->WantsExactImages()}
+   , ShortCalls {ctx->WantsShortCalls()}
++  , LazyReturnFlags {ctx->WantsLazyReturnFlags()}
+   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+ 
+   RAPass = Thread->PassManager->GetPass<IR::RegisterAllocationPass>("RA");
+@@ -815,12 +816,49 @@ void Arm64JITCore::EmitL1Lookup(ARMEmitter::Register RipReg) {
+   sub(TMP1, TMP1, RipReg.X());
+ }
+ 
++void Arm64JITCore::EmitStackAddFlags(int64_t Added, int64_t Moved) {
++  // As a block's own code would leave them: the carry inverted, PF the result, AF the operands' XOR as far as bit 4 goes.
++  const auto Size = CTX->Config.Is64BitMode ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++  const auto RSP = StaticRegisters[X86State::REG_RSP];
++  const auto Before = TMP3.R();
++  if (ARMEmitter::IsImmAddSub(Moved)) {
++    sub(Size, Before, RSP, Moved);
++  } else {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Moved);
++    sub(Size, Before, RSP, TMP4.R());
++  }
++  if (Added > 0 && ARMEmitter::IsImmAddSub(Added)) {
++    adds(Size, REG_PF, Before, Added);
++  } else {
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP4, Added);
++    adds(Size, REG_PF, Before, TMP4.R());
++  }
++  cfinv();
++  if (Added & 0x10) {
++    mvn(Size, REG_AF, Before);
++  } else {
++    mov(Size, REG_AF, Before);
++  }
++}
++
+ void Arm64JITCore::EmitLookupMisses() {
+   // NZCV is live, as in ExitFunction.
+   for (auto& Pending : PendingLookups) {
+     BindOrRestart(&Pending.Miss);
+     DebugData->GuestOpcodes.push_back({Pending.GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+     ARMEmitter::ForwardLabel Found;
++    if (Pending.StackMoved) {
++      EmitStackAddFlags(Pending.StackAdded, Pending.StackMoved);
++    }
++    if (Pending.Return && LazyReturnFlags) {
++      // The entry of a return point that reads flags, the other way round
++      ARMEmitter::ForwardLabel Other;
++      sub(TMP2, TMP2, Pending.RipReg.X());
++      (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &Other);
++      add(TMP2, TMP1, Pending.RipReg.X());
++      ret(TMP2);
++      (void)Bind(&Other);
++    }
+     if (Pending.Return) {
+       EmitL1Lookup(Pending.RipReg);
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Found);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 4c5f0aeb9..afb7caed1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -95,6 +95,7 @@ private:
+   FEXCore::Context::ContextImpl* CTX {};
+   const bool ExactImages {};
+   const bool ShortCalls {};
++  const bool LazyReturnFlags {};
+   const FEXCore::IR::IRListView* IR {};
+   uint64_t Entry {};
+   CPUBackend::CompiledCode CodeData {};
+@@ -139,8 +140,16 @@ private:
+     ARMEmitter::Register RipReg;
+     uint64_t GuestEntryOffset;
+     bool Return;
++    // LazyExitFlags: the flags of a stack pointer's addition, which the usual way leaves out
++    int64_t StackAdded;
++    int64_t StackMoved;
+   };
+   fextl::vector<PendingLookup> PendingLookups;
++  void EmitStackAddFlags(int64_t Added, int64_t Moved);
++
++  // LazyExitFlags: a call-ret stack's entry is <HostReturnPC, GuestReturnRIP> where the return point reads flags. Every return misses such
++  // an entry, and what a miss runs looks for it. No address is both the guest's code and ours.
++  void PushCallRetEntry(const IR::IROp_ExitFunction* Op, ARMEmitter::ForwardLabel* Return);
+ 
+   // LazyFloatMode: the out of line part of a block's check, which sets FPCR's bits and returns.
+   struct PendingFloatModeStub {
+diff --git a/FEXCore/Source/Interface/Core/JIT/Relocations.h b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+index 76f4667f1..b96baf971 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Relocations.h
++++ b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+@@ -41,6 +41,9 @@ enum class RelocationTypes : uint32_t {
+   // Patchable guest CRC
+   // Aligned to struct RelocGuestPatchableData
+   RELOC_GUEST_PATCHABLE_CRC_MOVE,
++
++  // Only in the disk cache, and patches nothing: the flags that an exit left out, checked against the target's code on load
++  RELOC_GUEST_EXIT_FLAGS,
+ };
+ 
+ struct FEX_PACKED RelocationHeader final {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 61146be15..c5faafe23 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -115,7 +115,13 @@ void OpDispatchBuilder::RETOp(OpcodeArgs) {
+   StoreGPRRegister(X86State::REG_RSP, SP);
+ 
+   // Store the new RIP
+-  ExitFunction(NewRIP, BranchHint::Return);
++  const auto StackAdd = BlockInfo ? BlockInfo->StackAddBefore(Op->PC) : Frontend::Decoder::DecodedBlockInformation::StackAdd {};
++  if (StackAdd.Moved) {
++    FlushRegisterCache();
++    _ExitFunction(GetOpSize(NewRIP), NewRIP, BranchHint::Return, InvalidNode, InvalidNode, 0, 0, 0, true, StackAdd.Added, StackAdd.Moved);
++  } else {
++    ExitFunction(NewRIP, BranchHint::Return);
++  }
+   BlockSetRIP = true;
+ }
+ 
+@@ -4146,8 +4152,10 @@ void OpDispatchBuilder::CreateJumpBlocks(const fextl::vector<FEXCore::Frontend::
+ }
+ 
+ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks,
+-                                      uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock) {
++                                      uint32_t NumInstructions, bool _Is64BitMode, bool MonoBackpatcherBlock,
++                                      const FEXCore::Frontend::Decoder::DecodedBlockInformation* _BlockInfo) {
+   Entry = RIP;
++  BlockInfo = _BlockInfo;
+   Is64BitMode = _Is64BitMode;
+   LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index bb9a77d54..f2adb22b4 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -212,9 +212,10 @@ public:
+     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
+   }
+   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
+-                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
++                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0,
++                                         uint8_t FlagsRead = Frontend::FlagLookAhead::ALL) {
+     FlushRegisterCache();
+-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
++    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, FlagsRead);
+   }
+   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
+     FlushRegisterCache();
+@@ -248,7 +249,7 @@ public:
+         const auto GPRSize = GetGPROpSize();
+         // If we don't have a jump target to a new block then we have to leave
+         // Set the RIP to the next instruction and leave
+-        ExitFunction(_InlineEntrypointOffset(GPRSize, NextRIP - Entry));
++        ExitFunction(_InlineEntrypointOffset(GPRSize, NextRIP - Entry), BranchHint::None, InvalidNode, InvalidNode, 0, 0, FlagsReadAt(NextRIP));
+       } else if (it != JumpTargets.end()) {
+         Jump(it->second.BlockEntry);
+         return true;
+@@ -355,7 +356,7 @@ public:
+   }
+ 
+   void BeginFunction(uint64_t RIP, const fextl::vector<FEXCore::Frontend::Decoder::DecodedBlocks>* Blocks, uint32_t NumInstructions,
+-                     bool Is64BitMode, bool MonoBackpatcherBlock);
++                     bool Is64BitMode, bool MonoBackpatcherBlock, const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo);
+   void Finalize();
+ 
+   // Dispatch builder functions
+@@ -1676,7 +1677,13 @@ private:
+       PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+       PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
+     }
+-    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
++    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize,
++                 FlagsReadAt(Op->PC + Op->InstSize + Offset));
++  }
++
++  // The flags that an exit to RIP has to leave right
++  uint8_t FlagsReadAt(uint64_t RIP) const {
++    return BlockInfo ? BlockInfo->FlagsReadAt(Is64BitMode ? RIP : RIP & 0xFFFFFFFFULL) : Frontend::FlagLookAhead::ALL;
+   }
+ 
+   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {
+@@ -2664,6 +2671,7 @@ private:
+   // XCHG ops that would patch code are replaced with a hook that performs the write and manually invalidates
+   // the target address.
+   bool IsMonoBackpatcherBlock {false};
++  const FEXCore::Frontend::Decoder::DecodedBlockInformation* BlockInfo {};
+   IROp_IRHeader* CurrentHeader {};
+ 
+   [[nodiscard]]
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index ee893519d..b388fc57f 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -313,8 +313,12 @@
+         "HasSideEffects": true,
+         "RAOverride": "2"
+       },
+-      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}": {
+-        "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching"
++      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}, u8:$FlagsRead{0x3F}, i1:$ReturnReadsFlags{true}, i64:$StackAdded{0}, i64:$StackMoved{0}": {
++        "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching",
++                 "FlagsRead: the status flags that the code there may read before it writes them, FlagLookAhead's bits",
++                 "ReturnReadsFlags: whether CallReturnBlock reads flags of the ret that goes to it",
++                 "StackAdded, StackMoved: with the latter not 0, a ret that is not predicted has to make the flags of adding the former to",
++                 "the stack pointer, which has gone up by the latter since"
+                 ],
+         "Inline": ["Any"],
+         "HasSideEffects": true,
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index a80a1dbd7..349d48db8 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -5,6 +5,7 @@ tags: ir|opts
+ $end_info$
+ */
+ 
++#include "Interface/Core/FlagLookAhead.h"
+ #include "Interface/IR/IR.h"
+ #include "Interface/IR/IREmitter.h"
+ #include "Interface/IR/Passes.h"
+@@ -32,6 +33,14 @@ $end_info$
+ 
+ namespace FEXCore::IR {
+ 
++// The same flags in this pass's order
++constexpr uint32_t FlagsFromLookAhead(uint8_t Flags) {
++  namespace X86 = Frontend::FlagLookAhead;
++  return (Flags & X86::OF ? FLAG_V : 0) | (Flags & X86::CF ? FLAG_C : 0) | (Flags & X86::ZF ? FLAG_Z : 0) | (Flags & X86::SF ? FLAG_N : 0) |
++         (Flags & X86::PF ? FLAG_P : 0) | (Flags & X86::AF ? FLAG_A : 0);
++}
++static_assert(FlagsFromLookAhead(Frontend::FlagLookAhead::ALL) == FLAG_ALL);
++
+ struct FlagInfoUnpacked {
+   // Set of flags read by the instruction.
+   unsigned Read;
+@@ -541,6 +550,8 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+     FlagsRead = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+   } else if (ExitOp->Op == IR::OP_JUMP) {
+     FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
++  } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
++    FlagsRead = FlagsFromLookAhead(ExitOp->C<IR::IROp_ExitFunction>()->FlagsRead);
+   }
+ 
+   // Iterate the block in reverse
+@@ -740,6 +751,11 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+       if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+       }
++    } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
++      auto Op = ExitOp->CW<IR::IROp_ExitFunction>();
++      if (!Op->CallReturnBlock.IsInvalid()) {
++        Op->ReturnReadsFlags = CFG.Get(Op->CallReturnBlock)->Flags != 0;
++      }
+     }
+   }
+ 
