@@ -1,0 +1,25 @@
+FEXCore: no branch folded for LE after a float compare
+
+After AXFLAG x86's "less or equal" is Z alone, equal or unordered; arm64's LE takes "less than" too. The table that folds a branch into the
+float compare before it named LE for it, so `ucomisd; jle` was taken for a smaller first operand. It keeps its two steps.
+
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 85eb1241a..a80a1dbd7 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -462,13 +462,13 @@ CondClass DeadFlagCalculationEliminination::X86ToArmFloatCond(CondClass X86) {
+   // E would be "equal or unordered", no condition code.
+   // G would be "greater than or less than", no condition code.
+   //
+-  // SF/OF conditions are trivial and therefore shouldn't actually be generated
++  // SF/OF conditions are trivial and therefore shouldn't actually be generated.
++  // LE after AXFLAG is Z alone, "equal or unordered": arm64's LE takes "less than" too.
+   switch (X86) {
+   case CondClass::UGE /* A  */: return CondClass::FGE /* GE */;
+   case CondClass::UGT /* AE */: return CondClass::FGT /* GT */;
+   case CondClass::ULT /* B  */: return CondClass::SLT /* LT */;
+   case CondClass::ULE /* BE */: return CondClass::SLE /* LE */;
+-  case CondClass::SLE /* LE */: return CondClass::SLE /* LE */;
+   default: return CondClass::AL;
+   }
+ }

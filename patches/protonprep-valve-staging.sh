@@ -1313,7 +1313,8 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/wined3d-dont-access-the-swapchains-of-the-device-on-the-idle-command-stream-thread.patch"
 
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
-    # thread's host side took, NtYieldExecution sleeping, and Wine as a 4K process on a kernel with per-process page sizes
+    # thread's host side took, NtYieldExecution sleeping, Wine as a 4K process on a kernel with per-process page sizes,
+    # and an ARM64EC library's imports called without a check of each call (the proton script turns it on)
     echo "WINE: -AARCH64- our ntdll fixes"
     apply_all_in_dir "../patches/wine-hotfixes/m3/"
 
@@ -1332,7 +1333,8 @@ apply_all_in_dir() {
 
     # no FPCR write at an ARM64EC exit when nothing changed; no preserve_all on MinGW (clang 23 lays its frame out wrong);
     # behind switches that the proton script turns on: FPCR's x86 modes set at the first float operation, an image's
-    # constants kept constants with the disk cache on, shorter entries, calls and returns
+    # constants kept constants with the disk cache on, shorter entries, calls and returns; without a switch: the state
+    # before an instruction that stops, and no branch folded for LE after a float compare
     pushd FEX
     echo "FEX: -AARCH64- our fixes"
     apply_all_in_dir "../patches/fex-m3/"

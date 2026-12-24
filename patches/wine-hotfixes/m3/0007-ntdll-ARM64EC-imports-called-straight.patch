@@ -1,0 +1,418 @@
+ntdll: an ARM64EC library's imports called straight, behind WINE_EC_DIRECT_IMPORTS
+
+Each import that ARM64EC code calls goes through the auxiliary import table, where the linker put a thunk that asks whether the target is
+ARM64EC code. Windows fills in the target itself once it has checked it; Wine never did. In Cyberpunk 2077 6 to 7 % of the CPU time was there.
+
+- An entry is filled only if its import leads to ARM64EC code (itself, or an unpatched export thunk) and both that page and the import table
+  are read-only. Kernel32's plain jumps, syscall stubs and delay-loaded imports stay checked.
+- It goes back to the thunk before NtProtectVirtualMemory (to a writable protection) or NtWriteVirtualMemory returns, so a hook is obeyed.
+- Another process's patch arrives by the cross-process list. A sender that finds no free entry asks for the heavy flush in place of dropping
+  its message; the handler then takes every entry back.
+
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 99fc3e2..5ea35e0 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -93,6 +93,8 @@ static void send_cross_process_notification( CROSS_PROCESS_WORK_LIST *list, UINT
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    /* no room for the message: have the process drop all that it derived from its memory */
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+ #endif
+ }
+ 
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index f5afaab..ea58fa0 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -1611,6 +1611,9 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
+             add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, dep_after );
+     }
+     if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
++#ifdef __arm64ec__
++    if (!status) arm64ec_bind_imports( wm->ldr.DllBase );
++#endif
+     return status;
+ }
+ 
+@@ -4649,6 +4652,9 @@ static void free_modref( WINE_MODREF *wm )
+ 
+     free_tls_slot( &wm->ldr );
+     RtlReleaseActivationContext( wm->ldr.ActivationContext );
++#ifdef __arm64ec__
++    arm64ec_unbind_imports( wm->ldr.DllBase );
++#endif
+     NtUnmapViewOfSection( NtCurrentProcess(), wm->ldr.DllBase );
+     if (wm->ai_limit_compute_thunk)
+     {
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 2799544..483d90f 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -185,6 +185,8 @@ extern NTSTATUS arm64ec_thread_init(void);
+ extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
+ extern void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+                                             const IMAGE_ARM64EC_METADATA *metadata );
++extern void arm64ec_bind_imports( void *module );
++extern void arm64ec_unbind_imports( void *module );
+ extern void invoke_arm64ec_syscall(void);
+ 
+ extern void *__os_arm64x_check_call;
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 9e9a211..1b01b3e 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -169,6 +169,8 @@ static BOOL send_cross_process_notification( HANDLE process, UINT id, const void
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    /* no room for the message: have the process drop all that it derived from its memory */
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+     NtUnmapViewOfSection( GetCurrentProcess(), list );
+     NtClose( section );
+     return TRUE;
+@@ -294,6 +296,241 @@ static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec
+         *(void **)get_rva( module, rva ) = ptr;
+ }
+ 
++/*******************************************************************
++ *         Direct imports
++ *
++ * ARM64EC code calls an imported function through its module's auxiliary IAT. The linker points the entries at
++ * thunks that pass the regular IAT's address through the call checker. Where that address leads to ARM64EC code, the
++ * entry can hold the function's own address, and the call needs no check.
++ *
++ * The check is what makes a hook work: x64 code hooks a function by patching its export thunk or the regular IAT. So
++ * an entry is direct only while neither can have changed: both are read-only when it is set, and the entry goes back to
++ * the linker's thunk before a call that makes either writable (or writes it) returns.
++ *
++ * Modules are added and removed under the loader lock. Entries are taken back without a lock, since the caller may
++ * have suspended every other thread. An unload waits for the threads that are taking entries back: only a thread that
++ * suspended one of them and then unloads could wait forever, and such a thread can deadlock on the loader lock already.
++ *
++ * Another process that makes a page writable tells of it through the cross-process work list. The entries go back once
++ * this process handles the list, as its translated code does; a message that found no room there comes as a flush.
++ */
++struct direct_imports
++{
++    void          *module;  /* NULL if the slot is free */
++    void         **iat;     /* the regular IAT */
++    void         **aux;     /* the auxiliary IAT */
++    void * const  *thunks;  /* the linker's copy of it */
++    ULONG          count;
++};
++
++static struct direct_imports direct_imports[512];
++static void *direct_start = (void *)~(ULONG_PTR)0, *direct_end;  /* covers all their IATs and export thunks */
++static LONG direct_users;  /* threads that are taking entries back */
++
++static const BYTE export_thunk[] =
++{
++    0x48, 0x8b, 0xc4,        /* mov  %rsp,%rax */
++    0x48, 0x89, 0x58, 0x20,  /* mov  %rbx,0x20(%rax) */
++    0x55,                    /* push %rbp */
++    0x5d,                    /* pop  %rbp */
++    0xe9                     /* jmp  arm_code */
++};
++#define EXPORT_THUNK_SIZE (sizeof(export_thunk) + sizeof(INT))
++
++static BOOL is_writable_prot( ULONG prot )
++{
++    return !!(prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
++}
++
++/* the ARM64EC code that a call to an imported address runs, NULL if it needs the call checker */
++static void *get_direct_target( void *func )
++{
++    INT offset;
++    void *target;
++
++    if (RtlIsEcCode( (ULONG_PTR)func )) return func;
++    if (!func || ((ULONG_PTR)func & 15)) return NULL;
++    if (memcmp( func, export_thunk, sizeof(export_thunk) )) return NULL;
++    memcpy( &offset, (char *)func + sizeof(export_thunk), sizeof(offset) );
++    target = (char *)func + EXPORT_THUNK_SIZE + offset;
++    return RtlIsEcCode( (ULONG_PTR)target ) ? target : NULL;
++}
++
++/* whether a page can be written to, as of now; info caches the last region asked for */
++static BOOL is_writable_page( const void *addr, MEMORY_BASIC_INFORMATION *info )
++{
++    if ((char *)addr < (char *)info->BaseAddress ||
++        (char *)addr >= (char *)info->BaseAddress + info->RegionSize)
++    {
++        if (NtQueryVirtualMemory( GetCurrentProcess(), addr, MemoryBasicInformation, info, sizeof(*info), NULL ))
++        {
++            memset( info, 0, sizeof(*info) );
++            return TRUE;
++        }
++    }
++    return info->State != MEM_COMMIT || is_writable_prot( info->Protect );
++}
++
++static BOOL use_direct_imports(void)
++{
++    static int enabled = -1;
++
++    if (enabled == -1)
++    {
++        UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_EC_DIRECT_IMPORTS" ), value;
++        WCHAR buffer[4];
++
++        value.Length = 0;
++        value.MaximumLength = sizeof(buffer);
++        value.Buffer = buffer;
++        enabled = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && buffer[0] == '1';
++    }
++    return enabled;
++}
++
++/* the length of a module's IAT: the end of its last import (the directory's size is that of its pages) */
++static ULONG get_iat_count( void *module, void **iat, ULONG size )
++{
++    const IMAGE_IMPORT_DESCRIPTOR *descr;
++    const IMAGE_THUNK_DATA *list;
++    ULONG count = 0, end, dir_size;
++
++    if (!(descr = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &dir_size ))) return 0;
++    for ( ; descr->Name && descr->FirstThunk; descr++)
++    {
++        void **first = get_rva( module, descr->FirstThunk );
++
++        if (first < iat || first >= iat + size / sizeof(*iat)) return 0;
++        list = get_rva( module, descr->OriginalFirstThunk ? descr->OriginalFirstThunk : descr->FirstThunk );
++        for (end = first - iat; list->u1.Ordinal; list++) end++;
++        count = max( count, end );
++    }
++    return count <= size / sizeof(*iat) ? count : 0;
++}
++
++/*******************************************************************
++ *         arm64ec_bind_imports
++ *
++ * Make a module's calls to ARM64EC imports direct, once its imports are resolved.
++ */
++void arm64ec_bind_imports( void *module )
++{
++    const IMAGE_ARM64EC_METADATA *metadata;
++    struct direct_imports *imports = NULL;
++    MEMORY_BASIC_INFORMATION info = { 0 };
++    ULONG_PTR start = (ULONG_PTR)direct_start, end = (ULONG_PTR)direct_end;
++    void **iat, **aux, *base, *target;
++    void * const *thunks;
++    ULONG i, count, direct = 0, size, protect_old;
++    SIZE_T aux_size;
++
++    if (__os_arm64x_check_icall != arm64x_check_call) return;  /* the emulator's own imports */
++    if (!use_direct_imports()) return;
++    if (!(metadata = arm64ec_get_module_metadata( module ))) return;
++    if (!metadata->AuxiliaryIAT || !metadata->AuxiliaryIATCopy) return;
++    if (!(iat = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IAT, &size ))) return;
++    if (!(count = get_iat_count( module, iat, size ))) return;
++    aux    = get_rva( module, metadata->AuxiliaryIAT );
++    thunks = get_rva( module, metadata->AuxiliaryIATCopy );
++    if (memcmp( aux, thunks, count * sizeof(*aux) )) return;  /* not as the linker left it */
++
++    for (i = 0; i < ARRAY_SIZE(direct_imports) && !imports; i++)
++        if (!direct_imports[i].module) imports = &direct_imports[i];
++    if (!imports) return;
++
++    base = aux;
++    aux_size = count * sizeof(*aux);
++    if (NtProtectVirtualMemory( GetCurrentProcess(), &base, &aux_size, PAGE_READWRITE, &protect_old )) return;
++
++    /* let the other threads know of the entries before they are set */
++
++    start = min( start, (ULONG_PTR)iat );
++    end   = max( end, (ULONG_PTR)(iat + count) );
++    for (i = 0; i < count; i++)
++    {
++        if (!get_direct_target( iat[i] )) continue;
++        start = min( start, (ULONG_PTR)iat[i] );
++        end   = max( end, (ULONG_PTR)iat[i] + EXPORT_THUNK_SIZE );
++    }
++    WritePointerRelease( &direct_start, (void *)start );
++    WritePointerRelease( &direct_end, (void *)end );
++    imports->iat    = iat;
++    imports->aux    = aux;
++    imports->thunks = thunks;
++    imports->count  = count;
++    InterlockedExchangePointer( &imports->module, module );
++
++    for (i = 0; i < count; i++)
++    {
++        if (!RtlIsEcCode( (ULONG_PTR)thunks[i] )) continue;  /* not a function */
++        if ((target = get_direct_target( iat[i] ))) WritePointerRelease( &aux[i], target );
++    }
++    MemoryBarrier();
++
++    /* A thread that made a page writable before it is asked for here may have missed the entries: the page is still
++     * writable or it holds what that thread wrote. One that does it later finds them. The protection is ordered by
++     * virtual_mutex, which both its change and its query take; what was written, by the barriers here and there. */
++
++    for (i = 0; i < count; i++)
++    {
++        if (aux[i] == thunks[i]) continue;
++        target = ReadPointerAcquire( &iat[i] );
++        if ((ULONG_PTR)target >= start && (ULONG_PTR)target < end &&
++            !is_writable_page( &iat[i], &info ) && !is_writable_page( target, &info ) &&
++            ReadPointerAcquire( &iat[i] ) == target && get_direct_target( target ) == aux[i]) direct++;
++        else WritePointerRelease( &aux[i], thunks[i] );
++    }
++    TRACE( "%p: %lu of %lu imports are direct\n", module, direct, count );
++}
++
++/*******************************************************************
++ *         arm64ec_unbind_imports
++ *
++ * Forget a module that is about to be unmapped.
++ */
++void arm64ec_unbind_imports( void *module )
++{
++    LARGE_INTEGER timeout = { .QuadPart = -10000 };
++    ULONG i;
++
++    for (i = 0; i < ARRAY_SIZE(direct_imports); i++)
++    {
++        if (direct_imports[i].module != module) continue;
++        InterlockedExchangePointer( &direct_imports[i].module, NULL );
++        while (InterlockedCompareExchange( &direct_users, 0, 0 )) NtDelayExecution( FALSE, &timeout );
++        break;
++    }
++}
++
++/* let the call checker see the imports whose IAT entry or export thunk may change in a range */
++static void check_imports_in_range( const void *addr, SIZE_T size )
++{
++    ULONG_PTR start = (ULONG_PTR)addr & ~(page_size - 1);
++    ULONG_PTR end = ((ULONG_PTR)addr + size + page_size - 1) & ~(page_size - 1);
++    ULONG i, j;
++
++    MemoryBarrier();
++    if (start >= (ULONG_PTR)ReadPointerAcquire( &direct_end ) ||
++        end <= (ULONG_PTR)ReadPointerAcquire( &direct_start )) return;
++
++    InterlockedIncrement( &direct_users );
++    for (i = 0; i < ARRAY_SIZE(direct_imports); i++)
++    {
++        struct direct_imports *imports = &direct_imports[i];
++
++        if (!ReadPointerAcquire( &imports->module )) continue;
++        for (j = 0; j < imports->count; j++)
++        {
++            ULONG_PTR entry = (ULONG_PTR)&imports->iat[j], func = (ULONG_PTR)imports->iat[j];
++
++            if (imports->aux[j] == imports->thunks[j]) continue;
++            if ((entry >= start && entry < end) || (func < end && func + EXPORT_THUNK_SIZE > start))
++                WritePointerRelease( &imports->aux[j], imports->thunks[j] );
++        }
++    }
++    InterlockedDecrement( &direct_users );
++}
++
+ /*******************************************************************
+  *         arm64ec_update_hybrid_metadata
+  */
+@@ -617,7 +854,7 @@ DEFINE_SYSCALL(NtWorkerFactoryWorkerReady, (HANDLE handle))
+ DEFINE_SYSCALL(NtWriteFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
+ DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
+ DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
+-DEFINE_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
++DEFINE_WRAPPED_SYSCALL(NtWriteVirtualMemory, (HANDLE process, void *addr, const void *buffer, SIZE_T size, SIZE_T *bytes_written))
+ DEFINE_SYSCALL(NtYieldExecution, (void))
+ 
+ NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
+@@ -803,13 +1040,18 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
+     NTSTATUS status;
+ 
+     if (!enter_syscall_callback())
+-        return syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
++    {
++        status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
++        if (!status && is_current && is_writable_prot( new_prot )) check_imports_in_range( *addr_ptr, *size_ptr );
++        return status;
++    }
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
+                                                       *addr_ptr, *size_ptr, 2, new_prot, 0 );
+     else if (pNotifyMemoryProtect) pNotifyMemoryProtect( *addr_ptr, *size_ptr, new_prot, FALSE, 0 );
+ 
+     status = syscall_NtProtectVirtualMemory( process, addr_ptr, size_ptr, new_prot, old_prot );
++    if (!status && is_current && is_writable_prot( new_prot )) check_imports_in_range( *addr_ptr, *size_ptr );
+ 
+     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
+                                                       *addr_ptr, *size_ptr, 2, new_prot, status );
+@@ -944,6 +1186,15 @@ NTSTATUS SYSCALL_API NtTerminateThread( HANDLE handle, LONG exit_code )
+     return syscall_NtTerminateThread( handle, exit_code );
+ }
+ 
++NTSTATUS SYSCALL_API NtWriteVirtualMemory( HANDLE process, void *addr, const void *buffer, SIZE_T size,
++                                           SIZE_T *bytes_written )
++{
++    NTSTATUS status = syscall_NtWriteVirtualMemory( process, addr, buffer, size, bytes_written );
++
++    if (RtlIsCurrentProcess( process )) check_imports_in_range( addr, size );
++    return status;
++}
++
+ NTSTATUS SYSCALL_API NtUnmapViewOfSection( HANDLE process, void *addr )
+ {
+     BOOL is_current = RtlIsCurrentProcess( process );
+@@ -1047,14 +1298,9 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+ 
+     if (flush)
+     {
++        check_imports_in_range( NULL, ~(SIZE_T)0 & ~(page_size - 1) );
+         if (pFlushInstructionCacheHeavy) pFlushInstructionCacheHeavy( NULL, 0 );
+-        while (entry)
+-        {
+-            next = entry->next;
+-            RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+-            entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+-        }
+-        return;
++        /* the emulator still needs the protections that the queued messages carry */
+     }
+ 
+     while (entry)
+@@ -1075,6 +1321,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+             break;
+         case CrossProcessPreVirtualProtect:
+         case CrossProcessPostVirtualProtect:
++            if (is_writable_prot( entry->args[0] )) check_imports_in_range( (void *)entry->addr, entry->size );
+             if (!pNotifyMemoryProtect) break;
+             pNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
+                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+index 1d2b2a6..003f4be 100644
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -1416,13 +1416,7 @@ void WINAPI Wow64ProcessPendingCrossProcessItems(void)
+     if (flush)
+     {
+         if (pBTCpuFlushInstructionCacheHeavy) pBTCpuFlushInstructionCacheHeavy( NULL, 0 );
+-        while (entry)
+-        {
+-            next = entry->next;
+-            RtlWow64PushCrossProcessWorkOntoFreeList( &list->free_list, entry );
+-            entry = next ? CROSS_PROCESS_LIST_ENTRY( &list->work_list, next ) : NULL;
+-        }
+-        return;
++        /* the emulator still needs the protections that the queued messages carry */
+     }
+ 
+     while (entry)
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index b4778a8..babf833 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -57,6 +57,8 @@ static BOOL WINAPIV send_cross_process_notification( HANDLE process, UINT id, co
+         }
+         RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
+     }
++    /* no room for the message: have the process drop all that it derived from its memory */
++    else RtlWow64RequestCrossProcessHeavyFlush( &list->work_list );
+     NtUnmapViewOfSection( GetCurrentProcess(), list );
+     NtClose( section );
+     return TRUE;
