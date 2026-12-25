@@ -1,0 +1,220 @@
+msvcrt, ntdll: memmove with vector registers on ARM64 and ARM64EC
+
+ucrtbase's and msvcrt's memmove and memcpy went a word at a time, a byte at a time up to where the destination is aligned; ntdll's a byte at
+a time, in vectors only where the compiler could tell that nothing overlaps. Up to 128 bytes the new one reads all before it writes any, past
+that it writes 64 aligned bytes a turn.
+
+ns a call on a P core of the M3 Max, native Linux code from the same sources, the mean over the alignments:
+
+  bytes          8    16    32    64   128   256  1024  4096  65536
+  ucrtbase's   5.1   4.8   5.5   6.3   7.7  10.4  27.3  97.5   1787
+  ntdll's      1.7   2.0   2.0   2.0   3.0   3.9  19.0  77.3   1267
+  this one     0.7   0.7   1.0   1.5   2.3   3.7  11.5  43.5    733
+
+diff --git a/dlls/msvcrt/string.c b/dlls/msvcrt/string.c
+index 6b4ffbf..49d451d 100644
+--- a/dlls/msvcrt/string.c
++++ b/dlls/msvcrt/string.c
+@@ -31,6 +31,7 @@
+ #include "msvcrt.h"
+ #include "bnum.h"
+ #include "winnls.h"
++#include "wine/arm64_mem.h"
+ #include "wine/asm.h"
+ #include "wine/debug.h"
+ 
+@@ -3054,6 +3055,8 @@ void * __cdecl memmove(void *dst, const void *src, size_t n)
+ {
+ #if defined(__x86_64__) && !defined(__arm64ec__)
+     return sse2_memmove(dst, src, n);
++#elif defined(__aarch64__) || defined(__arm64ec__)
++    return arm64_memmove(dst, src, n);
+ #else
+     unsigned char *d = dst;
+     const unsigned char *s = src;
+diff --git a/dlls/ntdll/string.c b/dlls/ntdll/string.c
+index 05c17a1..775b94a 100644
+--- a/dlls/ntdll/string.c
++++ b/dlls/ntdll/string.c
+@@ -33,6 +33,7 @@
+ #include "winnls.h"
+ #include "winternl.h"
+ #include "ntdll_misc.h"
++#include "wine/arm64_mem.h"
+ 
+ 
+ /* same as wctypes except for TAB, which doesn't have C1_BLANK for some reason... */
+@@ -103,6 +104,9 @@ int __cdecl memcmp( const void *ptr1, const void *ptr2, size_t n )
+  */
+ void * __cdecl memcpy( void *dst, const void *src, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    return arm64_memmove( dst, src, n );
++#else
+     unsigned char *d = dst;
+     const unsigned char *s = src;
+ 
+@@ -117,6 +121,7 @@ void * __cdecl memcpy( void *dst, const void *src, size_t n )
+         while (n--) *d-- = *s--;
+     }
+     return dst;
++#endif
+ }
+ 
+ 
+@@ -125,6 +130,9 @@ void * __cdecl memcpy( void *dst, const void *src, size_t n )
+  */
+ void * __cdecl memmove( void *dst, const void *src, size_t n )
+ {
++#if defined(__aarch64__) || defined(__arm64ec__)
++    return arm64_memmove( dst, src, n );
++#else
+     unsigned char *d = dst;
+     const unsigned char *s = src;
+ 
+@@ -139,6 +147,7 @@ void * __cdecl memmove( void *dst, const void *src, size_t n )
+         while (n--) *d-- = *s--;
+     }
+     return dst;
++#endif
+ }
+ 
+ 
+diff --git a/include/Makefile.in b/include/Makefile.in
+index cec9bca..5cba6f7 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -961,6 +961,7 @@ SOURCES = \
+ 	windowscontracts.idl \
+ 	windowsx.h \
+ 	wine/afd.h \
++	wine/arm64_mem.h \
+ 	wine/asm.h \
+ 	wine/atsvc.idl \
+ 	wine/condrv.h \
+diff --git a/include/wine/arm64_mem.h b/include/wine/arm64_mem.h
+new file mode 100644
+index 0000000..ecf0dc9
+--- /dev/null
++++ b/include/wine/arm64_mem.h
+@@ -0,0 +1,120 @@
++/*
++ * memmove for ARM64 and ARM64EC, with vector registers
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#ifndef __WINE_WINE_ARM64_MEM_H
++#define __WINE_WINE_ARM64_MEM_H
++
++#if defined(__aarch64__) || defined(__arm64ec__)
++
++typedef unsigned char      __attribute__((vector_size(16), aligned(1), may_alias)) arm64_mem_v16;
++typedef unsigned long long __attribute__((aligned(1), may_alias)) arm64_mem_u64;
++typedef unsigned int       __attribute__((aligned(1), may_alias)) arm64_mem_u32;
++
++#define V(p, i) (((arm64_mem_v16 *)(p))[i])
++
++/* Up to 128 bytes all is read before any is written, so an overlap needs no care. Past that the block at each end is
++ * read first and written last; between them a loop writes 64 aligned bytes a turn, in the direction that never writes
++ * over what it has still to read. ARM64EC code has v0-v15 alone: this takes nine. */
++static inline void *arm64_memmove( void *dst, const void *src, size_t n )
++{
++    unsigned char *d = dst;
++    const unsigned char *s = src;
++
++    if (n <= 16)
++    {
++        if (n >= 8)
++        {
++            unsigned long long a = *(const arm64_mem_u64 *)s, b = *(const arm64_mem_u64 *)(s + n - 8);
++            *(arm64_mem_u64 *)d = a;
++            *(arm64_mem_u64 *)(d + n - 8) = b;
++        }
++        else if (n >= 4)
++        {
++            unsigned int a = *(const arm64_mem_u32 *)s, b = *(const arm64_mem_u32 *)(s + n - 4);
++            *(arm64_mem_u32 *)d = a;
++            *(arm64_mem_u32 *)(d + n - 4) = b;
++        }
++        else if (n)
++        {
++            unsigned char a = s[0], b = s[n / 2], c = s[n - 1];
++            d[0] = a;
++            d[n / 2] = b;
++            d[n - 1] = c;
++        }
++    }
++    else if (n <= 32)
++    {
++        arm64_mem_v16 a = V(s, 0), b = V(s + n, -1);
++        V(d, 0) = a;
++        V(d + n, -1) = b;
++    }
++    else if (n <= 128)
++    {
++        arm64_mem_v16 a = V(s, 0), b = V(s, 1), y = V(s + n, -2), z = V(s + n, -1);
++        if (n > 64)
++        {
++            arm64_mem_v16 c = V(s, 2), e = V(s, 3), w = V(s + n, -4), x = V(s + n, -3);
++            V(d, 2) = c;
++            V(d, 3) = e;
++            V(d + n, -4) = w;
++            V(d + n, -3) = x;
++        }
++        V(d, 0) = a;
++        V(d, 1) = b;
++        V(d + n, -2) = y;
++        V(d + n, -1) = z;
++    }
++    else if ((size_t)d - (size_t)s >= n)
++    {
++        arm64_mem_v16 a = V(s, 0), w = V(s + n, -4), x = V(s + n, -3), y = V(s + n, -2), z = V(s + n, -1);
++        size_t skip = 16 - ((size_t)d & 15);
++        unsigned char *p = d + skip, *end = d + n;
++
++        s += skip;
++        do
++        {
++            arm64_mem_v16 e = V(s, 0), f = V(s, 1), g = V(s, 2), h = V(s, 3);
++            V(p, 0) = e;
++            V(p, 1) = f;
++            V(p, 2) = g;
++            V(p, 3) = h;
++            s += 64;
++            p += 64;
++        } while (p < end - 64);
++        V(d, 0) = a;
++        V(end, -4) = w;
++        V(end, -3) = x;
++        V(end, -2) = y;
++        V(end, -1) = z;
++    }
++    else
++    {
++        arm64_mem_v16 a = V(s, 0), b = V(s, 1), c = V(s, 2), e = V(s, 3), z = V(s + n, -1);
++        size_t skip = (size_t)(d + n) & 15;
++        unsigned char *p = d + n - skip;
++
++        s += n - skip;
++        do
++        {
++            arm64_mem_v16 f = V(s, -4), g = V(s, -3), h = V(s, -2), i = V(s, -1);
++            V(p, -4) = f;
++            V(p, -3) = g;
++            V(p, -2) = h;
++            V(p, -1) = i;
++            s -= 64;
++            p -= 64;
++        } while (p > d + 64);
++        V(d, 0) = a;
++        V(d, 1) = b;
++        V(d, 2) = c;
++        V(d, 3) = e;
++        V(d + n, -1) = z;
++    }
++    return dst;
++}
++#undef V
++#endif
++#endif

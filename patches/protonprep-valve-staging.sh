@@ -1174,7 +1174,8 @@ apply_all_in_dir() {
 
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
     # thread's host side took, NtYieldExecution sleeping, Wine as a 4K process on a kernel with per-process page sizes,
-    # and an ARM64EC library's imports called without a check of each call (the proton script turns it on)
+    # an ARM64EC library's imports called without a check of each call (the proton script turns it on), and memmove with
+    # vector registers
     echo "WINE: -AARCH64- our ntdll fixes"
     apply_all_in_dir "../patches/wine-hotfixes/m3/"
 
