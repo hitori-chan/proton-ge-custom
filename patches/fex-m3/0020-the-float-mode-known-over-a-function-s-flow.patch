@@ -1,0 +1,188 @@
+JIT: the float mode known over a function's flow
+
+Each block looked at the mode before its first float operation, because
+another block or native code may have come there with the bits clear. Now a
+block that only blocks with the bits set go to does not look. An entry point
+always does: native code, a return or another function's jump may come there.
+
+With the commit before, ns a call on an M3 Max, the mean of four turns:
+
+                                 64-bit          32-bit
+  no float operation yet     165.1 -> 162.5   62.6 -> 62.3
+  one before the loop        168.0 -> 163.6   84.2 -> 62.1
+  one between two calls      232.5 -> 185.2   84.4 -> 84.8
+  x87 between two calls      275.2 -> 179.8  125.5 -> 84.9
+
+FEX's x86 tests, 7,653 with no cache, a cold and a warm one: 7,623 pass, 30
+skipped, none fails.
+
+diff --git a/FEXCore/Scripts/json_ir_generator.py b/FEXCore/Scripts/json_ir_generator.py
+index 5a1533aff..337c503b0 100755
+--- a/FEXCore/Scripts/json_ir_generator.py
++++ b/FEXCore/Scripts/json_ir_generator.py
+@@ -410,13 +410,19 @@ FloatModeFreeOps = set("""
+     F80FYL2XP1
+ """.split())
+ 
++# The ops that come back into their block with the bits clear, from a handler or from C code
++FloatModeForgettingOps = {"Thunk", "XGetBV", "Print", "PrintMsg", "ProcessorID", "RDRAND", "MonoBackpatcherWrite"}
++
++def forgets_float_mode(op):
++    return not op.JITDispatch or op.OpClass == "F64" or op.Name in FloatModeForgettingOps
++
+ def needs_float_mode(op):
+     if op.OpClass in FloatModeFreeClasses:
+         return op.Name in FloatModeOpsInFreeClasses
+     return op.Name not in FloatModeFreeOps
+ 
+ def print_ir_float_mode():
+-    for name in FloatModeOpsInFreeClasses | FloatModeFreeOps:
++    for name in FloatModeOpsInFreeClasses | FloatModeFreeOps | FloatModeForgettingOps:
+         if name not in IROpNameSet:
+             ExitError(f"No op {name} for the float mode")
+ 
+@@ -425,6 +431,10 @@ def print_ir_float_mode():
+     for op in IROps:
+         output_file.write("\t{}, // {}\n".format("true" if op.Name != "Last" and needs_float_mode(op) else "false", op.Name))
+     output_file.write("};\n")
++    output_file.write("constexpr std::array<bool, OP_LAST + 1> IRForgetsFloatMode = {\n")
++    for op in IROps:
++        output_file.write("\t{}, // {}\n".format("true" if op.Name != "Last" and forgets_float_mode(op) else "false", op.Name))
++    output_file.write("};\n")
+     output_file.write("#undef IROP_FLOATMODE_IMPL\n")
+     output_file.write("#endif\n\n")
+ 
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index f73ab730a..bbdecb46a 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 67;
++  static constexpr uint16_t FormatVersion = 0x8000 | 68;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 4997617b4..a4c89c914 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -871,6 +871,53 @@ void Arm64JITCore::EmitLookupMisses() {
+   }
+ }
+ 
++void Arm64JITCore::FindFloatModeBlocks() {
++  FloatModeBlocks.assign(IR->GetHeader()->BlockCount, {.Effect = FloatModeEffect::None, .Reached = false, .Known = true, .Next = {-1, -1}});
++
++  bool First = true;
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    const auto BlockIROp = BlockHeader->C<IR::IROp_CodeBlock>();
++    auto& Block = FloatModeBlocks[BlockIROp->ID];
++    if (First || BlockIROp->EntryPoint) {
++      // Native code, a return or another function's jump may come here.
++      Block.Known = false;
++    }
++    First = false;
++
++    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      if (IR::IRForgetsFloatMode[IROp->Op]) {
++        Block.Effect = FloatModeEffect::Forgets;
++      } else if (NeedsFloatMode(IROp)) {
++        Block.Effect = FloatModeEffect::Sets;
++      } else if (IROp->Op == IR::OP_JUMP) {
++        Block.Next[0] = IR->GetOp<IR::IROp_CodeBlock>(IROp->C<IR::IROp_Jump>()->TargetBlock)->ID;
++      } else if (IROp->Op == IR::OP_CONDJUMP) {
++        Block.Next[0] = IR->GetOp<IR::IROp_CodeBlock>(IROp->C<IR::IROp_CondJump>()->TrueBlock)->ID;
++        Block.Next[1] = IR->GetOp<IR::IROp_CodeBlock>(IROp->C<IR::IROp_CondJump>()->FalseBlock)->ID;
++      }
++    }
++  }
++
++  // A block is reached with the bits set if each block that goes to it leaves them so. All are taken for such ones until one that goes
++  // there is found that does not.
++  for (bool Changed = true; Changed;) {
++    Changed = false;
++    for (const auto& Block : FloatModeBlocks) {
++      for (const auto Next : Block.Next) {
++        if (Next < 0) {
++          continue;
++        }
++        auto& Target = FloatModeBlocks[Next];
++        Target.Reached = true;
++        if (Target.Known && !Block.KnownAfter()) {
++          Target.Known = false;
++          Changed = true;
++        }
++      }
++    }
++  }
++}
++
+ void Arm64JITCore::EmitFloatModeStubs() {
+   for (auto& Pending : PendingFloatModeStubs) {
+     BindOrRestart(&Pending.Stub);
+@@ -1071,6 +1118,9 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
+   const bool UsesLazyFloatMode = LazyFloatMode();
++  if (UsesLazyFloatMode) {
++    FindFloatModeBlocks();
++  }
+ 
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+@@ -1136,8 +1186,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       BindOrRestart(Target);
+     }
+ 
+-    // Another block, or native code by way of an entrypoint, may have come here with the mode clear.
+-    FloatModeKnown = false;
++    // Without the bits set in each block that goes here, or from an entrypoint, the first float operation looks at the mode.
++    FloatModeKnown = UsesLazyFloatMode && FloatModeBlocks[BlockIROp->ID].Reached && FloatModeBlocks[BlockIROp->ID].Known;
+ 
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+       if (UsesLazyFloatMode && !FloatModeKnown && NeedsFloatMode(IROp)) {
+@@ -1156,6 +1206,10 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       }
+     }
+ 
++    LOGMAN_THROW_A_FMT(!UsesLazyFloatMode || FloatModeKnown || !FloatModeBlocks[BlockIROp->ID].KnownAfter() ||
++                         !FloatModeBlocks[BlockIROp->ID].Reached,
++                       "Block {} forgets the float mode unseen", BlockIROp->ID);
++
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 25b0932f4..dc5f66a32 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -174,6 +174,26 @@ private:
+   void EmitFloatModeCheck();
+   void EmitFloatModeStubs();
+ 
++  // LazyFloatMode: what each block does with the mode, and whether it can only be reached with the bits set, by CodeBlock's ID
++  enum class FloatModeEffect : uint8_t {
++    None,
++    Sets,
++    Forgets,
++  };
++  struct FloatModeBlock {
++    FloatModeEffect Effect;
++    bool Reached;
++    bool Known;
++    int32_t Next[2];
++
++    [[nodiscard]]
++    bool KnownAfter() const {
++      return Effect == FloatModeEffect::Sets || (Effect == FloatModeEffect::None && Known);
++    }
++  };
++  fextl::vector<FloatModeBlock> FloatModeBlocks;
++  void FindFloatModeBlocks();
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);

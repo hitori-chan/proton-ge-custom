@@ -1,0 +1,39 @@
+ARM64EC: a wild address is not looked up past the native code's map
+
+A jump or a call to an address at or above 1 << 47 read the bitmap of native
+code past its end. The read faulted in the dispatcher, or in the entry from
+native code, before the guest's registers were in its state: a vectored handler
+got the registers of the call before, and the fault came back without end.
+
+Such an address is no native code: it now goes to the JIT, which raises the
+access violation at it.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 325945e97..97db6acb3 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -161,6 +161,11 @@ void Dispatcher::EmitDispatcher() {
+   // Clobbers TMP1/2
+   // Check the EC code bitmap incase we need to exit the JIT to call into native code.
+   ARMEmitter::ForwardLabel l_NotECCode;
++  // The map ends at EC_CODE_BITMAP_MAX_ADDRESS. A wild address above it is no native code, and reading its bit would fault
++  // here, where the guest's registers are not in its state yet: the handler would get old ones.
++  lsr(ARMEmitter::Size::i64Bit, TMP2, RipReg, FEXCore::ilog2(EC_CODE_BITMAP_MAX_ADDRESS));
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &l_NotECCode);
++
+   ldr(TMP1, ARMEmitter::XReg::x18, TEB_PEB_OFFSET);
+   ldr(TMP1, TMP1, PEB_EC_CODE_BITMAP_OFFSET);
+ 
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 7f3af19fc..70924f5aa 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -16,6 +16,8 @@ RetToEntryThunk:
+ 
+ check_target_ec:
+   // Check if target is in fact x86 code
++  lsr x17, x9, #47
++  cbnz x17, enter_jit // Past the map's end: a wild address, which faults in the JIT
+   ldr x16, [x18, #0x60] // TEB->PEB
+   ldr x16, [x16, #0x368] // PEB->EcCodeBitMap
+   lsr x17, x9, #18

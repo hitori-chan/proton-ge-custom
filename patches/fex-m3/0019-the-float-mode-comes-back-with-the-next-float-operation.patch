@@ -1,0 +1,250 @@
+JIT: the float mode comes back with the next float operation
+
+With LazyFloatMode the refill after a call out of the JIT set FPCR's NEP and
+AH again wherever they had been set before it. A write that changes FPCR costs
+an ISB's time, and most such calls are followed by another one before any float
+code: a loop of system calls or of x87 helpers paid for two writes a turn.
+
+The refill now records that the bits are clear, and the next float operation
+sets them, as the first one after an entry does. On WoW64 MXCSR's DAZ goes into
+FPCR's FIZ there too. ARM64EC keeps setting FIZ at the refill.
+
+diff --git a/FEXCore/Scripts/json_ir_generator.py b/FEXCore/Scripts/json_ir_generator.py
+index d50d81bc3..5a1533aff 100755
+--- a/FEXCore/Scripts/json_ir_generator.py
++++ b/FEXCore/Scripts/json_ir_generator.py
+@@ -391,8 +391,9 @@ def print_ir_structs(defines):
+     output_file.write("#endif\n\n")
+ 
+ # Whether an op's host code depends on FPCR's NEP and AH bits: every float instruction does (a NaN's sign, denormals, the
+-# upper part of a scalar result), integer ones, moves, loads and stores do not. An op this does not know counts as one that
+-# does: that costs a check, the reverse a wrong result.
++# upper part of a scalar result), integer ones, moves, loads and stores do not. The 80-bit ones are integer code, or C code
++# called with the bits clear. An op this does not know counts as one that does: that costs a check, the reverse a wrong
++# result.
+ FloatModeFreeClasses = {"Misc", "Branch", "Moves", "StaticRA", "Memory", "Atomic", "ALU", "Crypto", "Backend"}
+ FloatModeOpsInFreeClasses = {"PushRoundingMode", "NZCVSelectV", "Select", "Float_ToGPR_S", "Float_ToGPR_ZS", "FCmp"}
+ FloatModeFreeOps = set("""
+@@ -404,6 +405,9 @@ FloatModeFreeOps = set("""
+     VUDot4 VUDot2 VUSDot4 VSDot4 VSDot2 VUAddLP VSAddLP VUAdALP VSAdALP VUMulH VSMulH VUABDL VUABDL2 VUShl VUShr
+     VSShr VUShlS VUShrS VSShrS VUShrSWide VSShrSWide VUShlSWide VInsElement VInsGPR VExtr VCMPEQ VCMPGT VUCMPGT
+     VTBL1 VTBL2 VTBX1 VBSL VPCMPESTRX VPCMPISTRX VBlendImm VCastFromGPR VDupFromGPR VLoadTwoGPRs
++    F80Add F80Sub F80Mul F80Div F80ATAN F80FPREM F80FPREM1 F80SCALE F80CVT F80CVTInt F80CVTTo F80CVTToInt F80Round
++    F80F2XM1 F80TAN F80SIN F80COS F80SINCOS F80SQRT F80XTRACT_EXP F80XTRACT_SIG F80Cmp F80BCDLoad F80BCDStore F80FYL2X
++    F80FYL2XP1
+ """.split())
+ 
+ def needs_float_mode(op):
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index d4684b9af..233e88e5d 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -680,7 +680,7 @@
+         "Default": "false",
+         "AffectsCodeGen": "true",
+         "Desc": [
+-          "With FEAT_AFP, sets FPCR's NEP and AH bits at the first x86 float instruction instead of at each entry to the JIT.",
++          "With FEAT_AFP, sets FPCR's NEP and AH bits at the first x86 float instruction after native code instead of at each entry to the JIT.",
+           "A call between x86 and native ARM64EC code with no float instruction on the way then writes FPCR not at all."
+         ]
+       },
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 3ec96c79e..f1a89b7cc 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -647,9 +647,30 @@ bool Arm64Emitter::LazyFloatMode() const {
+   return EmitterCTX->HostFeatures.SupportsAFP && EmitterCTX->Config.LazyFloatMode();
+ }
+ 
++bool Arm64Emitter::LazyFIZ() const {
++  return EmitterCTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Arm64ec;
++}
++
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP && Options.SetFPCR) {
++  if (LazyFloatMode()) {
++    if (Options.SetFPCR) {
++      // The spill cleared the bits. They stay so until the next float operation: a write that changes FPCR costs an ISB's time, and most
++      // calls out of the JIT are followed by another one before any float code.
++      strb(ARMEmitter::WReg::zr, STATE.R(), offsetof(FEXCore::Core::CPUState, FloatMode));
++      FloatModeKnown = false;
++
++      if (Options.SetFIZ && !LazyFIZ()) {
++        ARMEmitter::ForwardLabel NoDAZ;
++        ldr(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, mxcsr));
++        (void)tbz(TmpReg2, 6, &NoDAZ);
++        mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++        orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, 1U << 0);
++        msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++        (void)Bind(&NoDAZ);
++      }
++    }
++  } else if (EmitterCTX->HostFeatures.SupportsAFP && Options.SetFPCR) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+@@ -659,16 +680,9 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
+     //
+     // Additional interesting AFP bits:
+     // FIZ(0): Flush Inputs to Zero
+-    if (LazyFloatMode()) {
+-      // Only if they were set before the spill. Writing the value that is already there is cheap.
+-      ldrb(TmpReg2.W(), STATE.R(), offsetof(FEXCore::Core::CPUState, FloatMode));
+-      orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, TmpReg2);
+-      FloatModeKnown = false;
+-    } else {
+-      orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
+-          (1U << 2) |   // NEP
+-            (1U << 1)); // AH
+-    }
++    orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg,
++        (1U << 2) |   // NEP
++          (1U << 1)); // AH
+ 
+     if (Options.SetFIZ) {
+       // Insert MXCSR.DAZ in to FIZ
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 7816bee17..4100a27fb 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -151,11 +151,15 @@ protected:
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
+-  // Whether FPCR's NEP and AH bits are set by the first float operation of a block instead of on each entry to the JIT.
++  // Whether FPCR's NEP and AH bits are set by the first float operation after native code instead of on each entry to the JIT.
+   bool LazyFloatMode() const;
+ 
++  // LazyFloatMode: whether that operation sets FIZ as well, from MXCSR. Not in ARM64EC, whose native code shares x86's float control: FIZ
++  // is what that code left, and MXCSR here may be older.
++  bool LazyFIZ() const;
++
+   // LazyFloatMode: true while the code being emitted can only be reached with the bits set.
+-  // Calls out of the JIT forget it: what runs there may enter the JIT again and leave with the bits clear.
++  // Calls out of the JIT forget it: they leave the bits clear.
+   bool FloatModeKnown {};
+ 
+   // Correlate an ARM register back to an x86 register index.
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 86006ce3a..f73ab730a 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 66;
++  static constexpr uint16_t FormatVersion = 0x8000 | 67;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index f52a12b54..4997617b4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -508,6 +508,9 @@ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
+ #endif
+       break;
+     }
++
++    // The handler's way back
++    FloatModeKnown = false;
+   }
+ }
+ 
+@@ -872,6 +875,10 @@ void Arm64JITCore::EmitFloatModeStubs() {
+   for (auto& Pending : PendingFloatModeStubs) {
+     BindOrRestart(&Pending.Stub);
+     mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++    if (LazyFIZ()) {
++      ldr(TMP2.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
++      bfxil(ARMEmitter::Size::i64Bit, TMP1, TMP2, 6, 1);
++    }
+     movz(ARMEmitter::Size::i32Bit, TMP2, FEXCore::Core::CPUState::FPCR_FLOAT_MODE);
+     orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2);
+     // FPCR before the state: a signal between the two finds zero, which claims nothing.
+diff --git a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+index 818ec231e..9626c7425 100644
+--- a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+@@ -5348,6 +5348,7 @@ DEF_OP(F64FPREM) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FPREMHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5363,6 +5364,7 @@ DEF_OP(F64FPREM1) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FPREM1Handler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5376,6 +5378,7 @@ DEF_OP(F64SIN) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64SinHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5389,6 +5392,7 @@ DEF_OP(F64COS) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64CosHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5402,6 +5406,7 @@ DEF_OP(F64TAN) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64TanHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5418,6 +5423,7 @@ DEF_OP(F64ATAN) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64AtanHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5434,6 +5440,7 @@ DEF_OP(F64FYL2X) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FYL2XHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5450,6 +5457,7 @@ DEF_OP(F64FYL2XP1) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64FYL2XP1Handler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5465,6 +5473,7 @@ DEF_OP(F64SCALE) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64ScaleHandler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
+@@ -5478,6 +5487,7 @@ DEF_OP(F64F2XM1) {
+   ldr(TMP1, STATE_PTR(CpuStateFrame, Pointers.F64F2XM1Handler));
+   str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
+   blr(TMP1);
++  FloatModeKnown = false;
+   ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
+   fmov(Dst.D(), VTMP1.D());
+ }
