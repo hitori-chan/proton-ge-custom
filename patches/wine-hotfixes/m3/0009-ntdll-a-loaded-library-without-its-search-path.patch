@@ -1,0 +1,76 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] ntdll: a loaded library without its search path
+
+LoadLibrary() of a library's name alone made the search path first, though a loaded library is found by its name before
+any path is read: the program's directory, the system's, and PATH, which takes two walks through the environment. Grim
+Dawn's controller library loads one many times a frame: 2.4 % of the game's main thread.
+
+With the loader's lock held, a name that is loaded, that is no API set's, that the activation context leaves alone and
+that GE's upscaler switches do not send to another file is loaded again without a path.
+---
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3645,6 +3645,36 @@
+     return WINE_UNIX_CALL( unix_wine_server_handle_to_fd, &params );
+ }
+ 
++/***********************************************************************
++ *	is_loaded_by_name  (internal)
++ *
++ * Whether load_dll() needs no search path: the library is given by its name alone and is loaded.
++ * The loader_section must be locked while calling this function.
++ */
++static BOOL is_loaded_by_name( const WCHAR *name )
++{
++    SECTION_IMAGE_INFORMATION image_info;
++    UNICODE_STRING nt_name;
++    struct file_id id;
++    HANDLE mapping;
++    BOOL redirected;
++    WCHAR override[260];
++    WINE_MODREF *wm;
++
++    if (contains_path( name ) || !find_basename_module( name )) return FALSE;
++
++    /* load_dll() may load another file for the name, whose imports are searched in the path */
++    if (load_dll_optiscaler_hack( name, override, ARRAY_SIZE(override) ) ||
++        load_dll_streamline_hack( name, override, ARRAY_SIZE(override) )) return FALSE;
++
++    /* an API set or the activation context may have another file for the name */
++    if (!find_dll_file( NULL, name, &nt_name, &wm, &mapping, &image_info, &id, &redirected, TRUE ) && !wm)
++        NtClose( mapping );
++    RtlFreeUnicodeString( &nt_name );
++    return wm != NULL;
++}
++
++
+ /******************************************************************
+  *		LdrLoadDll (NTDLL.@)
+  */
+@@ -3661,14 +3691,22 @@
+     WCHAR *path_name = NULL, *dummy;
+ 
+     if (load_flags) flags = *load_flags;
+-    if (!search_path || ((ULONG_PTR)search_path & 1))
++    if (search_path && !((ULONG_PTR)search_path & 1)) path_name = (WCHAR *)search_path;
++
++    RtlEnterCriticalSection( &loader_section );
++
++    /* the search path takes two walks through the environment, and some games load a loaded library many times a frame */
++    if (!path_name && (((ULONG_PTR)search_path & load_library_search_flags) ||
++                       !is_loaded_by_name( dllname ? dllname : libname->Buffer )))
+     {
++        RtlLeaveCriticalSection( &loader_section );
+         if ((nts = LdrGetDllPath( libname->Buffer, (ULONG_PTR)search_path & load_library_search_flags, &path_name, &dummy )))
++        {
++            RtlFreeHeap( GetProcessHeap(), 0, dllname );
+             return nts;
++        }
++        RtlEnterCriticalSection( &loader_section );
+     }
+-    else path_name = (WCHAR *)search_path;
+-
+-    RtlEnterCriticalSection( &loader_section );
+ 
+     nts = load_dll( path_name, dllname ? dllname : libname->Buffer, flags, &wm, FALSE );
+ 
