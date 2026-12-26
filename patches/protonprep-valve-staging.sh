@@ -1312,6 +1312,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- wined3d: don't access the swapchains of the device on the idle command stream thread"
     apply_patch "../patches/wine-hotfixes/pending/wined3d-dont-access-the-swapchains-of-the-device-on-the-idle-command-stream-thread.patch"
 
+    # GTA V Enhanced froze while loading on NVIDIA: it calls ClipCursor in a loop, every call sent requests and commits
+    echo "WINE: -PENDING- winewayland: don't repeat unchanged pointer constraint requests"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-repeat-unchanged-pointer-constraint-requests.patch"
+
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
     # thread's host side took, a spin that yields sleeping, Wine as a 4K process on a kernel with per-process page sizes,
     # an ARM64EC library's imports called without a check of each call (the proton script turns it on), and memmove with
