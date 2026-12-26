@@ -1,0 +1,21 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] kernelbase: the upscalers' switch read only for their libraries
+
+GE's loaddll_upscaler_hack() looked WINE_UPSCALER_REPLACE up at every LoadLibrary(), a walk through the whole environment:
+1.4 % of Grim Dawn's main thread, whose controller library loads a loaded library many times a frame. The name comes first
+now. GetEnvironmentVariableW() takes the size in characters, too.
+---
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -558,7 +558,10 @@
+     WCHAR envW[64] = {0};
+     UINT ret;
+ 
+-    ret = GetEnvironmentVariableW( L"WINE_UPSCALER_REPLACE", envW, sizeof(envW));
++    /* the environment is read only for a library this may redirect */
++    if (!wcsstr( name, L"amd_fidelityfx_" ) && !wcsstr( name, L"nvngx_dlss" ) && !wcsstr( name, L"libxe" )) return FALSE;
++
++    ret = GetEnvironmentVariableW( L"WINE_UPSCALER_REPLACE", envW, ARRAY_SIZE(envW));
+     if ( !ret || ret >= ARRAY_SIZE(envW) ) return FALSE;
+ 
+     if ( wcsstr( envW, L"ffx3" ) )
