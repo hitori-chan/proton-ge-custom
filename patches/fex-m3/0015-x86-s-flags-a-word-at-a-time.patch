@@ -1,0 +1,134 @@
+Core: x86's flags taken apart and put together a word at a time
+
+Each 32-bit call into Wine's 64-bit side and back packs the guest's EFLAGS
+from a byte each and spreads them again, one bit at a time. Eight at once
+now; the empty x87 tag word, the usual one, is not worked out per register.
+
+On the M3 Max (P core): a system call of a 32-bit program 92.8 ns for 114.5.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 145785e99..c69b4e0be 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -200,28 +200,31 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
+   return State ? State->RIP : Thread->CurrentFrame->State.rip;
+ }
+ 
++// The EFLAGS bits that CPUState::flags keeps as they are, bit n's value in the lowest bit of byte n. The bits past them are zero.
++constexpr static uint32_t DIRECT_EFLAGS = 0xFFF32A;
++
++// Bit n of a byte to byte n, 0 or 1.
++constexpr static uint64_t SpreadBits(uint8_t Bits) {
++  constexpr uint64_t EachByte = 0x0101'0101'0101'0101ULL;
++  return ((((Bits * EachByte) & 0x8040'2010'0804'0201ULL) + 0x7f * EachByte) >> 7) & EachByte;
++}
++
++// The lowest bit of byte n to bit n.
++constexpr static uint8_t GatherBits(uint64_t Bytes) {
++  return ((Bytes & 0x0101'0101'0101'0101ULL) * 0x0102'0408'1020'4080ULL) >> 56;
++}
++
+ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
+                                                  uint64_t PSTATE, uint64_t HostPC) {
+   const auto Frame = Thread->CurrentFrame;
+   uint32_t EFLAGS {};
+ 
+-  // Currently these flags just map 1:1 inside of the resulting value.
+-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_EFLAG_BITS; ++i) {
+-    switch (i) {
+-    case X86State::RFLAG_CF_RAW_LOC:
+-    case X86State::RFLAG_PF_RAW_LOC:
+-    case X86State::RFLAG_AF_RAW_LOC:
+-    case X86State::RFLAG_TF_RAW_LOC:
+-    case X86State::RFLAG_ZF_RAW_LOC:
+-    case X86State::RFLAG_SF_RAW_LOC:
+-    case X86State::RFLAG_OF_RAW_LOC:
+-    case X86State::RFLAG_DF_RAW_LOC:
+-      // Intentionally do nothing.
+-      // These contain multiple bits which can corrupt other members when compacted.
+-      break;
+-    default: EFLAGS |= uint32_t {Frame->State.flags[i]} << i; break;
+-    }
++  for (size_t i = 0; i < 24; i += 8) {
++    uint64_t Bytes;
++    memcpy(&Bytes, &Frame->State.flags[i], sizeof(Bytes));
++    EFLAGS |= uint32_t {GatherBits(Bytes)} << i;
+   }
++  EFLAGS &= DIRECT_EFLAGS;
+ 
+   uint32_t Packed_NZCV {};
+   if (WasInJIT) {
+@@ -269,9 +272,6 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
+   uint32_t AF = ((Frame->State.af_raw ^ PFByte) & (1 << 4)) ? 1 : 0;
+   EFLAGS |= AF << X86State::RFLAG_AF_RAW_LOC;
+ 
+-  uint8_t TFByte = Frame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+-  EFLAGS |= (TFByte & 1) << X86State::RFLAG_TF_RAW_LOC;
+-
+   // DF is pretransformed, undo the transform from 1/-1 back to 0/1
+   uint8_t DFByte = Frame->State.flags[X86State::RFLAG_DF_RAW_LOC];
+   if (DFByte & 0x80) {
+@@ -332,32 +332,23 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
+ 
+ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) {
+   const auto Frame = Thread->CurrentFrame;
+-  for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_EFLAG_BITS; ++i) {
+-    switch (i) {
+-    case X86State::RFLAG_OF_RAW_LOC:
+-    case X86State::RFLAG_CF_RAW_LOC:
+-    case X86State::RFLAG_ZF_RAW_LOC:
+-    case X86State::RFLAG_SF_RAW_LOC:
+-      // Intentionally do nothing.
+-      break;
+-    case X86State::RFLAG_AF_RAW_LOC:
+-      // AF stored in bit 4 in our internal representation. It is also
+-      // XORed with byte 4 of the PF byte, but we write that as zero here so
+-      // we don't need any special handling for that.
+-      Frame->State.af_raw = (EFLAGS & (1U << i)) ? (1 << 4) : 0;
+-      break;
+-    case X86State::RFLAG_PF_RAW_LOC:
+-      // PF is inverted in our internal representation.
+-      Frame->State.pf_raw = (EFLAGS & (1U << i)) ? 0 : 1;
+-      break;
+-    case X86State::RFLAG_DF_RAW_LOC:
+-      // DF is encoded as 1/-1
+-      Frame->State.flags[i] = (EFLAGS & (1U << i)) ? 0xff : 1;
+-      break;
+-    default: Frame->State.flags[i] = (EFLAGS & (1U << i)) ? 1 : 0; break;
+-    }
++  for (size_t i = 0; i < 24; i += 8) {
++    const uint64_t Mask = SpreadBits(DIRECT_EFLAGS >> i) * 0xff;
++    uint64_t Bytes;
++    memcpy(&Bytes, &Frame->State.flags[i], sizeof(Bytes));
++    Bytes = (Bytes & ~Mask) | (SpreadBits(EFLAGS >> i) & Mask);
++    memcpy(&Frame->State.flags[i], &Bytes, sizeof(Bytes));
+   }
+ 
++  // AF stored in bit 4 in our internal representation. It is also
++  // XORed with byte 4 of the PF byte, but we write that as zero here so
++  // we don't need any special handling for that.
++  Frame->State.af_raw = EFLAGS & (1U << X86State::RFLAG_AF_RAW_LOC);
++  // PF is inverted in our internal representation.
++  Frame->State.pf_raw = ((EFLAGS >> X86State::RFLAG_PF_RAW_LOC) & 1) ^ 1;
++  // DF is encoded as 1/-1
++  Frame->State.flags[X86State::RFLAG_DF_RAW_LOC] = (EFLAGS & (1U << X86State::RFLAG_DF_RAW_LOC)) ? 0xff : 1;
++
+   // Calculate packed NZCV. Note CF is inverted.
+   uint32_t Packed_NZCV {};
+   Packed_NZCV |= (EFLAGS & (1U << X86State::RFLAG_OF_RAW_LOC)) ? 1U << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_OF_RAW_LOC) : 0;
+diff --git a/FEXCore/include/FEXCore/Utils/FPState.h b/FEXCore/include/FEXCore/Utils/FPState.h
+index 824f3c55d..8bf51d506 100644
+--- a/FEXCore/include/FEXCore/Utils/FPState.h
++++ b/FEXCore/include/FEXCore/Utils/FPState.h
+@@ -38,6 +38,11 @@ static inline X87Tag GetX87Tag(uint64_t (&Reg)[2], bool Valid) {
+ }
+ 
+ static inline uint16_t ConvertFromAbridgedFTW(uint16_t FSW, uint64_t (&MM)[8][2], uint8_t AbridgedFTW) {
++  if (!AbridgedFTW) {
++    // Every register is empty: the usual state outside of x87 code.
++    return 0xffff;
++  }
++
+   const uint32_t StackTop = (FSW >> 11) & 0b111;
+ 
+   uint16_t FTW = 0;
