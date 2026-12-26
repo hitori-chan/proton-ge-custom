@@ -1,0 +1,564 @@
+JIT: a thread that waits in a loop can be suspended
+
+A Windows host suspends a thread where its code reads the suspend doorbell:
+at a unit's entry and at an unconditional jump back. A loop that ends in a
+conditional jump back (pause; cmp [lock], 0; jne), in jrcxz or in loop read
+it nowhere, so SuspendThread waited for as long as the loop ran: for ever
+where the lock's holder was suspended before it, as a garbage collector does.
+
+A conditional jump back now looks at the doorbell, two instructions that do
+not branch, where its loop may wait. Not where it surely ends by itself: a
+register moves one way alone each time round, by additions or by loads from
+where it points, nothing else in the loop writes it, and the loop's end
+depends on it. The whole loop is read, with the loops that cross it. A list
+ends by itself only if the pointer is what is compared, as it may be a ring.
+A list walk is worth the care: an extra load took it from 0.25 to 0.98 ns a
+step on an M3 (the core's guess of a load's value).
+
+The cache's format: 64.
+
+64 and 32 bit, under qemu: 13 ways to wait, none of which could be suspended
+before, each suspended, its context read and resumed: 0 wrong. A counting
+loop gives its sum. The instruction tests pass.
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 85e0028da..bd261a47b 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 55;
++  static constexpr uint16_t FormatVersion = 0x8000 | 64;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 381ac8ee2..4846e5565 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -265,11 +265,8 @@ DEF_OP(Jump) {
+   PendingTargetLabel = JumpTarget(Op->TargetBlock);
+ }
+ 
+-DEF_OP(CondJump) {
+-  auto Op = IROp->C<IR::IROp_CondJump>();
+-
+-  auto TrueTargetLabel = JumpTarget(Op->TrueBlock);
+-
++template<typename T>
++void Arm64JITCore::EmitCondBranch(const IR::IROp_CondJump* Op, T* TrueTargetLabel) {
+   if (Op->FromNZCV) {
+     b_OrRestart(MapCC(Op->Cond), TrueTargetLabel);
+   } else {
+@@ -298,10 +295,39 @@ DEF_OP(CondJump) {
+       LOGMAN_THROW_A_FMT(false, "CondJump expected simple condition");
+     }
+   }
++}
+ 
++DEF_OP(CondJump) {
++  auto Op = IROp->C<IR::IROp_CondJump>();
++
++  if (Op->MayWait) {
++    // Two instructions that do not branch, in a loop that may be a short one that does not wait at all.
++    auto& Pending = PendingWaitStubs.emplace_back();
++    LoadSuspendDoorbell(TMP2);
++    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Pending.Stub);
++    BindOrRestart(&Pending.Return);
++    Pending.Op = Op;
++  }
++
++  EmitCondBranch(Op, JumpTarget(Op->TrueBlock));
+   PendingTargetLabel = JumpTarget(Op->FalseBlock);
+ }
+ 
++void Arm64JITCore::EmitWaitStubs() {
++  for (auto& Pending : PendingWaitStubs) {
++    ARMEmitter::ForwardLabel GoesBack;
++    BindOrRestart(&Pending.Stub);
++    EmitCondBranch(Pending.Op, &GoesBack);
++    b_OrRestart(&Pending.Return);
++
++    // The state at the loop's start
++    BindOrRestart(&GoesBack);
++    DebugData->GuestOpcodes.push_back({Pending.Op->TrueOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++    brk(SuspendMagic);
++    b_OrRestart(JumpTarget(Pending.Op->TrueBlock));
++  }
++}
++
+ DEF_OP(Syscall) {
+   SpillStaticRegs(TMP1);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 0a4aeba0f..64e75b9b4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -888,6 +888,13 @@ void Arm64JITCore::EmitFloatModeStubs() {
+   }
+ }
+ 
++void Arm64JITCore::LoadSuspendDoorbell(ARMEmitter::Register Dst) {
++  constexpr size_t SuspendDoorbellOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) -
++                                           offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++  static_assert(SuspendDoorbellOffset <= 16380 && SuspendDoorbellOffset % 4 == 0);
++  ldr(Dst.W(), STATE, SuspendDoorbellOffset);
++}
++
+ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   if (CTX->Config.NeedsPendingInterruptFaultCheck) {
+     // Trigger a fault if there are any pending interrupts
+@@ -904,11 +911,7 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+   }
+ 
+   if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux) {
+-    static constexpr uint16_t SuspendMagic {0xCAFE};
+-    constexpr size_t SuspendDoorbellOffset = offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage.InternalData.SuspendDoorbell) -
+-                                             offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+-    static_assert(SuspendDoorbellOffset <= 16380 && SuspendDoorbellOffset % 4 == 0);
+-    ldr(TMP2.W(), STATE, SuspendDoorbellOffset);
++    LoadSuspendDoorbell(TMP2);
+     ARMEmitter::ForwardLabel l_NoSuspend;
+     (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
+     brk(SuspendMagic);
+@@ -1008,6 +1011,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
+   PendingFloatModeStubs.clear();
++  PendingWaitStubs.clear();
+   PendingEntries.clear();
+   PendingGuestRIPs.clear();
+   PendingLookups.clear();
+@@ -1166,6 +1170,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   PendingTargetLabel = nullptr;
+ 
+   EmitFloatModeStubs();
++  EmitWaitStubs();
+ 
+   for (auto& Pending : PendingEntries) {
+     CodeData.EntryPoints.emplace(Pending.GuestRIP, GetCursorAddress<uint8_t*>());
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index afb7caed1..25b0932f4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -158,6 +158,17 @@ private:
+   };
+   fextl::vector<PendingFloatModeStub> PendingFloatModeStubs;
+ 
++  // The suspend checks of loops that may wait, behind the code: Stub takes the branch again, and its thread is suspended if it goes back.
++  struct PendingWaitStub {
++    ARMEmitter::ForwardLabel Stub;
++    ARMEmitter::BackwardLabel Return;
++    const IR::IROp_CondJump* Op;
++  };
++  fextl::vector<PendingWaitStub> PendingWaitStubs;
++  void EmitWaitStubs();
++  template<typename T>
++  void EmitCondBranch(const IR::IROp_CondJump* Op, T* TrueTargetLabel);
++
+   [[nodiscard]]
+   bool NeedsFloatMode(const IR::IROp_Header* IROp) const;
+   void EmitFloatModeCheck();
+@@ -708,6 +719,9 @@ private:
+   void EmitDivllu(ARMEmitter::Register Quotient, ARMEmitter::Register Remainder, ARMEmitter::Register Upper, ARMEmitter::Register Lower,
+                   ARMEmitter::Register Divisor);
+ 
++  static constexpr uint16_t SuspendMagic {0xCAFE};
++  void LoadSuspendDoorbell(ARMEmitter::Register Dst);
++
+   void EmitSuspendInterruptCheck();
+ 
+   bool HasSuspendInterruptCheck() const;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index c5faafe23..6e5dc8f7f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -9,6 +9,7 @@ $end_info$
+ #include "FEXCore/Core/HostFeatures.h"
+ #include "FEXCore/Utils/Telemetry.h"
+ #include "Interface/Context/Context.h"
++#include "Interface/Core/FlagLookAhead.h"
+ #include "Interface/Core/OpcodeDispatcher.h"
+ #include "Interface/Core/X86Tables/X86Tables.h"
+ #include "Interface/IR/IR.h"
+@@ -28,6 +29,8 @@ $end_info$
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <cstring>
++#include <string_view>
+ 
+ namespace FEXCore::IR {
+ 
+@@ -672,6 +675,281 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
+   StoreResultGPR(Op, SrcCond);
+ }
+ 
++namespace {
++  constexpr uint32_t RegBit(uint32_t Reg) {
++    return Reg <= X86State::REG_R15 ? 1U << Reg : 0;
++  }
++
++  // The registers that a memory operand's address is made of
++  uint32_t AddressRegs(const X86Tables::DecodedOperand& Operand) {
++    if (Operand.IsGPRDirect()) {
++      return RegBit(Operand.Data.GPR.GPR);
++    }
++    if (Operand.IsGPRIndirect() || Operand.IsGPRIndirectRelocation()) {
++      return RegBit(Operand.Data.GPRIndirect.GPR);
++    }
++    if (Operand.IsSIB() || Operand.IsSIBRelocation()) {
++      return RegBit(Operand.Data.SIB.Base) | RegBit(Operand.Data.SIB.Index);
++    }
++    return 0;
++  }
++
++  // What an instruction writes beside the register that is its destination
++  uint32_t ImplicitWrites(std::string_view Name, const X86Tables::DecodedInst& Inst) {
++    using namespace X86State;
++    constexpr uint32_t A = 1U << REG_RAX, C = 1U << REG_RCX, D = 1U << REG_RDX, B = 1U << REG_RBX, SP = 1U << REG_RSP, BP = 1U << REG_RBP,
++                       SI = 1U << REG_RSI, DI = 1U << REG_RDI;
++    struct Writer {
++      std::string_view Name;
++      uint32_t Regs;
++    };
++    constexpr static std::array Writers = std::to_array<Writer>({
++      {"MUL", A | D},
++      {"DIV", A | D},
++      {"IDIV", A | D},
++      {"CMPXCHG", A},
++      {"CMPXCHG8B/16B", A | D},
++      {"CDQE", A},
++      {"CQO", D},
++      {"LODS", A | C | SI},
++      {"STOS", C | DI},
++      {"SCAS", C | DI},
++      {"MOVS", C | SI | DI},
++      {"MOVSB", C | SI | DI},
++      {"CMPS", C | SI | DI},
++      {"CMPSB", C | SI | DI},
++      {"INSB", C | DI},
++      {"INSW", C | DI},
++      {"OUTS", C | SI},
++      {"IN", A},
++      {"CPUID", A | B | C | D},
++      {"RDTSC", A | D},
++      {"RDTSCP", A | C | D},
++      {"RDPMC", A | D},
++      {"RDMSR", A | D},
++      {"XGETBV", A | D},
++      {"RDPKRU", A | D},
++      {"LAHF", A},
++      {"SALC", A},
++      {"XLAT", A},
++      {"AAA", A},
++      {"AAS", A},
++      {"AAD", A},
++      {"AAM", A},
++      {"DAA", A},
++      {"DAS", A},
++      {"FNSTSW", A},
++      {"PCMPESTRI", C},
++      {"PCMPISTRI", C},
++      {"VPCMPESTRI", C},
++      {"VPCMPISTRI", C},
++      {"ENTER", SP | BP},
++      {"LEAVE", SP | BP},
++      {"POPA", 0xFF},
++      {"XBEGIN", A},
++      {"XABORT", A},
++      {"CALL", ~0U},
++      {"CALLF", ~0U},
++      {"INT", ~0U},
++      {"SYSCALL", ~0U},
++    });
++    for (const auto& Writer : Writers) {
++      if (Writer.Name == Name) {
++        return Writer.Regs;
++      }
++    }
++
++    if (Name == "MOV" && Inst.TableInfo->Flags & X86Tables::InstFlags::FLAGS_MEM_OFFSET) {
++      return Inst.OP == 0xA0 || Inst.OP == 0xA1 ? A : 0;
++    }
++    if (Name == "XCHG" || Name == "XADD" || Name == "MULX") {
++      uint32_t Regs = 0;
++      for (const auto& Src : Inst.Src) {
++        Regs |= Src.IsGPR() ? RegBit(Src.Data.GPR.GPR) : 0;
++      }
++      return Regs;
++    }
++    return Name == "IMUL" && Inst.Src[0].IsNone() ? A | D : 0;
++  }
++
++  // The address that a conditional jump or a loop instruction goes to, zero for any other instruction
++  uint64_t ConditionalTarget(std::string_view Name, const X86Tables::DecodedInst& Inst, bool Is64Bit) {
++    if (!(Name.starts_with('J') && Name != "JMP" && Name != "JMPF") && !Name.starts_with("LOOP")) {
++      return 0;
++    }
++    if (!Inst.Src[0].IsLiteral() && !Inst.Src[0].IsLiteralPatchable()) {
++      return 0;
++    }
++    const uint64_t Target = Inst.PC + Inst.InstSize + Inst.Src[0].Literal();
++    return Is64Bit ? Target : Target & 0xFFFF'FFFFULL;
++  }
++} // namespace
++
++OpDispatchBuilder::GuestBlockRegs OpDispatchBuilder::ReadGuestBlock(const FEXCore::Frontend::Decoder::DecodedBlocks& Block) const {
++  using namespace FEXCore::Frontend;
++  GuestBlockRegs Regs {.Begin = Block.Entry, .End = Block.Entry + Block.Size};
++
++  const auto* First = Block.DecodedInstructions;
++  const auto* Last = First + Block.NumInstructions;
++  for (auto Inst = First; Inst != Last; ++Inst) {
++    const std::string_view Name = Inst->TableInfo && Inst->TableInfo->Name ? Inst->TableInfo->Name : "";
++    const auto& Src = Inst->Src[0].IsNone() ? Inst->Src[1] : Inst->Src[0];
++    const uint32_t Dest = Inst->Dest.IsGPR() ? RegBit(Inst->Dest.Data.GPR.GPR) : 0;
++    const uint32_t SrcReg = Src.IsGPR() ? RegBit(Src.Data.GPR.GPR) : 0;
++
++    if (Name == "NOP" || (Inst->OPRaw == 0x90 && Name == "XCHG" && Dest == 1U << X86State::REG_RAX)) {
++      continue;
++    }
++    if (Name.starts_with("LOOP")) {
++      Regs.Down |= 1U << X86State::REG_RCX;
++      continue;
++    }
++
++    const auto Move = [&](int64_t By) {
++      (By > 0 ? Regs.Up : Regs.Down) |= By ? Dest : 0;
++    };
++
++    if (Name == "LEA") {
++      const bool Plain = Src.IsGPRIndirect();
++      const uint32_t Base = Src.IsSIB() || Src.IsSIBRelocation() ? RegBit(Src.Data.SIB.Base) : AddressRegs(Src);
++      const uint32_t Index = Src.IsSIB() || Src.IsSIBRelocation() ? RegBit(Src.Data.SIB.Index) : 0;
++      if (Base == Dest && !Index) {
++        // One that moves by nothing is padding.
++        if (Src.IsGPRIndirectRelocation() || Src.IsSIBRelocation()) {
++          Regs.Stepped |= Dest;
++        } else {
++          Move(Plain ? Src.Data.GPRIndirect.Displacement : Src.IsSIB() ? Src.Data.SIB.Offset : 0);
++        }
++      } else if (Base != Index && (Base == Dest || (Index == Dest && Base && Src.Data.SIB.Scale == 1))) {
++        Regs.Stepped |= Dest;
++      } else {
++        Regs.Written |= Dest;
++      }
++      continue;
++    }
++
++    for (const auto* Operand : {&Inst->Dest, &Inst->Src[0], &Inst->Src[1], &Inst->Src[2]}) {
++      Regs.Address |= AddressRegs(*Operand);
++    }
++    Regs.Written |= ImplicitWrites(Name, *Inst);
++
++    if (!Dest || Name == "CMP" || Name == "TEST" || Name == "BT" || Name == "PUSH" || (Name == "MOV" && SrcReg == Dest)) {
++      continue;
++    }
++    if (Name == "INC" || Name == "DEC") {
++      Move(Name == "INC" ? 1 : -1);
++    } else if ((Name == "ADD" || Name == "SUB") && Src.IsLiteral()) {
++      const uint32_t Unused = 64 - 8 * std::clamp<uint32_t>(IR::OpSizeToSize(OpSizeFromDst(Inst)), 1, 8);
++      const auto By = static_cast<int64_t>(Src.Literal() << Unused) >> Unused;
++      Move(Name == "ADD" ? By : -By);
++    } else if ((Name == "ADD" || Name == "SUB") && SrcReg != Dest && (SrcReg || Src.IsLiteralRelocation() || Src.IsLiteralPatchable())) {
++      Regs.Stepped |= Dest;
++    } else if (Name == "MOV" && (AddressRegs(Src) & Dest)) {
++      Regs.Followed |= Dest;
++    } else {
++      Regs.Written |= Dest;
++    }
++  }
++
++  if (First == Last) {
++    return Regs;
++  }
++
++  // The jump at the end, and the registers that the instruction its flags come from reads or writes
++  const auto* Jump = Last - 1;
++  const std::string_view JumpName = Jump->TableInfo && Jump->TableInfo->Name ? Jump->TableInfo->Name : "";
++  Regs.Target = ConditionalTarget(JumpName, *Jump, Is64BitMode);
++  if (JumpName.starts_with("LOOP")) {
++    Regs.Compared = 1U << X86State::REG_RCX;
++  } else if (Regs.Target && JumpName != "JrCXZ") {
++    for (auto Inst = Jump; Inst != First;) {
++      --Inst;
++      std::array<uint8_t, FlagLookAhead::MAX_INST_SIZE * 2> Code {};
++      memcpy(Code.data(), reinterpret_cast<const void*>(Inst->PC), std::min<size_t>(Inst->InstSize, FlagLookAhead::MAX_INST_SIZE));
++      const auto Effect = FlagLookAhead::Decode(Code.data(), Is64BitMode);
++      if (!Effect.Size || (Effect.Write & FlagLookAhead::ConditionReads(Jump->OP & 0xF))) {
++        for (const auto* Operand : {&Inst->Dest, &Inst->Src[0], &Inst->Src[1], &Inst->Src[2]}) {
++          Regs.Compared |= Operand->IsGPR() ? RegBit(Operand->Data.GPR.GPR) : 0;
++        }
++        break;
++      }
++    }
++  }
++  return Regs;
++}
++
++bool OpDispatchBuilder::LoopMayWait(OpcodeArgs, uint64_t Target) {
++  if (!BlockInfo) {
++    return true;
++  }
++  if (GuestBlocks.empty()) {
++    for (const auto& Block : BlockInfo->Blocks) {
++      GuestBlocks.emplace_back(ReadGuestBlock(Block));
++    }
++  }
++
++  // The loop is the code from its start to its jump back, and that of each loop that begins or ends inside it but not both. An
++  // unconditional jump back looks at the doorbell itself.
++  uint64_t Begin = Target;
++  uint64_t End = Op->PC + Op->InstSize;
++  for (bool Grown = true; Grown;) {
++    Grown = false;
++    for (const auto& Block : GuestBlocks) {
++      if (!Block.Target || Block.Target >= Block.End) {
++        continue;
++      }
++      if (Block.Target < Begin && Block.End > Begin && Block.End < End) {
++        Begin = Block.Target;
++        Grown = true;
++      } else if (Block.Target > Begin && Block.Target < End && Block.End > End) {
++        End = Block.End;
++        Grown = true;
++      }
++    }
++  }
++
++  uint32_t Written = 0, Up = 0, Down = 0, Stepped = 0, Followed = 0;
++  const GuestBlockRegs* First {};
++  const GuestBlockRegs* Last {};
++  for (const auto& Block : GuestBlocks) {
++    if (Block.Begin < Begin || Block.Begin >= End) {
++      continue;
++    }
++    Written |= Block.Written;
++    Up |= Block.Up;
++    Down |= Block.Down;
++    Stepped |= Block.Stepped;
++    Followed |= Block.Followed;
++    First = Block.Begin == Target ? &Block : First;
++    Last = Block.End == Op->PC + Op->InstSize ? &Block : Last;
++  }
++  if (!First || !Last) {
++    return true;
++  }
++
++  // A loop that counts, or that walks memory or a list, ends by itself: it has a register that
++  // - moves one way alone: by additions or by subtractions, or by loads from where the register itself points,
++  // - does so each time round, thus in the first block or in the last,
++  // - and that the end depends on. The flags of the jump back, or of the first block's way out, come from it. An address made of a counter
++  //   leaves the memory that there is. A list's end shows in the pointer alone, as a list may be a ring.
++  // Whatever is not seen to be one may be waiting.
++  const bool FirstLeaves = First->Target && (First->Target < Begin || First->Target >= End);
++  const uint32_t Compared = Last->Compared | (FirstLeaves ? First->Compared : 0);
++  const uint32_t Counts = (Up & ~(Down | Stepped | Followed)) | (Down & ~(Up | Stepped | Followed)) | (Stepped & ~(Up | Down | Followed));
++  const uint32_t Follows = Followed & ~(Up | Down | Stepped);
++  const uint32_t EachTime = First->Moved() | Last->Moved();
++  return !(EachTime & ~Written & ((Counts & (Compared | First->Address | Last->Address)) | (Follows & Compared)));
++}
++
++void OpDispatchBuilder::LookForSuspend(OpcodeArgs, IRPair<IR::IROp_CondJump>& CondJump, uint64_t Target) {
++  // A thread is suspended where its code looks for it. One that waits for a lock whose holder is suspended already goes round in a loop
++  // for ever: without a look there it never is, and the thread that suspends them waits for it.
++  if (Target <= Op->PC && CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux && LoopMayWait(Op, Target)) {
++    CondJump.first->MayWait = true;
++    CondJump.first->TrueOffset = Target - Entry;
++  }
++}
++
+ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+   // Calculate flags early.
+   CalculateDeferredFlags();
+@@ -715,6 +993,7 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+     // Taking branch block
+     if (TrueBlock != JumpTargets.end()) {
+       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
++      LookForSuspend(Op, CondJump_, Target);
+     } else {
+       // Make sure to start a new block after ending this one
+       auto JumpTarget = CreateNewCodeBlockAtEnd();
+@@ -766,6 +1045,7 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
+     // Taking branch block
+     if (TrueBlock != JumpTargets.end()) {
+       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
++      LookForSuspend(Op, CondJump_, Target);
+     } else {
+       // Make sure to start a new block after ending this one
+       auto JumpTarget = CreateNewCodeBlockAtEnd();
+@@ -836,6 +1116,7 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
+     // Taking branch block
+     if (TrueBlock != JumpTargets.end()) {
+       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
++      LookForSuspend(Op, CondJump_, Target);
+     } else {
+       // Make sure to start a new block after ending this one
+       auto JumpTarget = CreateNewCodeBlockAtEnd();
+@@ -4156,6 +4437,7 @@ void OpDispatchBuilder::BeginFunction(uint64_t RIP, const fextl::vector<FEXCore:
+                                       const FEXCore::Frontend::Decoder::DecodedBlockInformation* _BlockInfo) {
+   Entry = RIP;
+   BlockInfo = _BlockInfo;
++  GuestBlocks.clear();
+   Is64BitMode = _Is64BitMode;
+   LOGMAN_THROW_A_FMT(Is64BitMode == CTX->Config.Is64BitMode, "Expected operating mode to not change at runtime!");
+   IsMonoBackpatcherBlock = MonoBackpatcherBlock;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index f2adb22b4..fa1a584ff 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1427,6 +1427,35 @@ protected:
+   }
+ 
+ private:
++  // A guest block of the unit as the search for loops that end by themselves sees it. Each set has a bit a general register.
++  struct GuestBlockRegs {
++    uint64_t Begin;
++    uint64_t End;
++    uint64_t Target;   // of the conditional jump at the end, zero without one
++    uint32_t Compared; // read or written by the instruction that jump's flags come from
++    uint32_t Address;  // part of a memory operand's address
++    uint32_t Up;       // moved by an addition of a constant,
++    uint32_t Down;     // a subtraction of one,
++    uint32_t Stepped;  // an addition whose direction is not known,
++    uint32_t Followed; // a load from where the register itself points,
++    uint32_t Written;  // and in any other way
++
++    uint32_t Moved() const {
++      return Up | Down | Stepped | Followed;
++    }
++  };
++  fextl::vector<GuestBlockRegs> GuestBlocks; // empty until the unit's first conditional jump back
++
++  [[nodiscard]]
++  GuestBlockRegs ReadGuestBlock(const FEXCore::Frontend::Decoder::DecodedBlocks& Block) const;
++
++  // Whether the loop that Op, a conditional jump at its block's end, goes back to at Target may go on until another thread writes
++  [[nodiscard]]
++  bool LoopMayWait(X86Tables::DecodedOp Op, uint64_t Target);
++
++  // Op's jump to Target, in the unit: looks at the suspend doorbell where it goes back in a loop that may wait
++  void LookForSuspend(X86Tables::DecodedOp Op, IRPair<IR::IROp_CondJump>& CondJump, uint64_t Target);
++
+   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
+   FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index b388fc57f..18c254a58 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -308,7 +308,10 @@
+         "HasSideEffects": true,
+         "RAOverride": "0"
+       },
+-      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}": {
++      "CondJump SSA:$Cmp1, SSA:$Cmp2, SSA:$TrueBlock, SSA:$FalseBlock, CondClass:$Cond{CondClass::NEQ}, OpSize:$CompareSize{OpSize::iInvalid}, i1:$FromNZCV{false}, i1:$MayWait{false}, u32:$TrueOffset{0}": {
++        "Desc": ["MayWait: TrueBlock is the start, at TrueOffset in the guest's code, of a loop that may go on until another thread writes:",
++                 "a thread that is to be suspended is on its way there"
++                ],
+         "Inline": ["", "AddSub"],
+         "HasSideEffects": true,
+         "RAOverride": "2"

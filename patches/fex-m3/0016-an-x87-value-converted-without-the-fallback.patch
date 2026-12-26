@@ -1,0 +1,296 @@
+Dispatcher: an x87 value converted without the fallback
+
+With the exact x87 mode (FEX_X87REDUCEDPRECISION=0) each store of an 80-bit
+value as a float, a double or an integer called softfloat through the
+dispatcher: every register the callee may touch saved and restored, FPCR
+written twice. 32-bit code returns its floats that way. The dispatcher now
+rounds a normal value itself, in the control word's four modes, and leaves
+the rest (a NaN, an infinity, a denormal result, an integer out of range) to
+the old path. FISTTP has a fallback of its own.
+
+On the M3 Max (P core), a conversion in 32-bit code: to a float 2.4 ns for
+33.5, a double 2.5 for 33.3, a 16-bit integer 3.0 for 35.7, 32 bits 2.1 for
+32.2, 64 bits 2.0 for 34.1. The result and the invalid flag of 1.28 million
+conversions (64 classes of value, rounding and size, among them denormals and
+values whose integer bit is clear) are the old path's; those of the valid
+encodings are an x86 CPU's too but for the flag at a 16-bit integer's limits,
+where the old path differs as well. Over a table of 54 such edge values, 3,456
+conversions, the whole status and control words are the old path's. The
+instruction tests pass.
+
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 689fb7b86..684ccdb35 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -677,6 +677,9 @@ void Dispatcher::EmitDispatcher() {
+       FABI_I16_I16_F80_PTR,
+       FABI_I32_I16_F80_PTR,
+       FABI_I64_I16_F80_PTR,
++      FABI_I16_I16_F80_TRUNC_PTR,
++      FABI_I32_I16_F80_TRUNC_PTR,
++      FABI_I64_I16_F80_TRUNC_PTR,
+       FABI_I64_I16_F80_F80_PTR,
+       FABI_F80_I16_F80_PTR,
+       FABI_F80_I16_F80_F80_PTR,
+@@ -960,6 +963,142 @@ void Dispatcher::EmitF64ToExtF80() {
+   (void)Bind(&Done);
+ }
+ 
++// Rounds the integer in TMP4 by the fraction in TMP1 (its first bit is the half) and the sign in TMP2, as FCW.RC says.
++// Clobbers TMP1, TMP3 and NZCV.
++void Dispatcher::EmitExtF80Round(ARMEmitter::Size Size) {
++  ARMEmitter::ForwardLabel Directed;
++  ARMEmitter::ForwardLabel Apply;
++
++  // What is added to the fraction carries exactly when the integer goes up.
++  ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
++  ubfx(ARMEmitter::Size::i32Bit, TMP3, TMP3, 10, 2);
++  (void)cbnz(ARMEmitter::Size::i32Bit, TMP3, &Directed);
++
++  // To nearest: a half goes up only from an odd integer.
++  LoadConstant(ARMEmitter::Size::i64Bit, TMP3, 0x7FFF'FFFF'FFFF'FFFFULL);
++  tst(ARMEmitter::Size::i64Bit, TMP4, 1);
++  cinc(ARMEmitter::Size::i64Bit, TMP3, TMP3, ARMEmitter::Condition::CC_NE);
++  (void)b(&Apply);
++
++  // Down (1) takes any fraction of a negative value up in magnitude, up (2) that of a positive one, truncation (3) none.
++  (void)Bind(&Directed);
++  add(ARMEmitter::Size::i32Bit, TMP3, TMP3, TMP2);
++  cmp(ARMEmitter::Size::i32Bit, TMP3, 2);
++  csetm(ARMEmitter::Size::i64Bit, TMP3, ARMEmitter::Condition::CC_EQ);
++
++  (void)Bind(&Apply);
++  cmn(ARMEmitter::Size::i64Bit, TMP1, TMP3);
++  cinc(Size, TMP4, TMP4, ARMEmitter::Condition::CC_CS);
++}
++
++// extF80 in VTMP1 to a signed integer in TMP1, for magnitudes under 2^(Bits - 2): neither they nor their rounding leave the range.
++// Goes to Slow with nothing but TMP1 to TMP3 changed for all others (larger, infinite, NaN), which may raise an exception.
++void Dispatcher::EmitExtF80ToInt(uint32_t Bits, bool Truncate, ARMEmitter::ForwardLabel* Slow) {
++  const auto Size = Bits == 64 ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++  ARMEmitter::ForwardLabel BelowOne;
++  ARMEmitter::BackwardLabel Round;
++  ARMEmitter::BackwardLabel Rounded;
++
++  // How many bits of the significand are fraction
++  umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
++  and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
++  LoadConstant(ARMEmitter::Size::i32Bit, TMP1, 0x403E);
++  sub(ARMEmitter::Size::i32Bit, TMP3, TMP1, TMP3);
++  sub(ARMEmitter::Size::i32Bit, TMP1, TMP3, 64 - (Bits - 2));
++  (void)tbnz(TMP1, 31, Slow);
++
++  mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++  str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
++
++  fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
++  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
++  cmp(ARMEmitter::Size::i32Bit, TMP3, 64);
++  (void)b(ARMEmitter::Condition::CC_HS, &BelowOne);
++
++  lsrv(ARMEmitter::Size::i64Bit, TMP4, TMP1, TMP3);
++  if (!Truncate) {
++    neg(ARMEmitter::Size::i32Bit, TMP3, TMP3);
++    lslv(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP3);
++
++    (void)Bind(&Round);
++    EmitExtF80Round(Size);
++  }
++
++  (void)Bind(&Rounded);
++  cmp(ARMEmitter::Size::i32Bit, TMP2, 0);
++  cneg(Size, TMP1, TMP4, ARMEmitter::Condition::CC_NE);
++  ldr(TMP2.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
++  msr(ARMEmitter::SystemRegister::NZCV, TMP2);
++  ret();
++
++  (void)Bind(&BelowOne);
++  mov(ARMEmitter::Size::i64Bit, TMP4, ARMEmitter::Reg::zr);
++  if (Truncate) {
++    (void)b(&Rounded);
++  } else {
++    // From a half up the significand is the fraction. Below it only matters that there is one.
++    (void)b(ARMEmitter::Condition::CC_EQ, &Round);
++    cmp(ARMEmitter::Size::i64Bit, TMP1, 0);
++    cset(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Condition::CC_NE);
++    (void)b(&Round);
++  }
++}
++
++// extF80 in VTMP1 to a float or a double in VTMP1, for zeros and for normal values whose result is normal as well.
++// Goes to Slow with nothing but TMP1 to TMP3 changed for all others.
++void Dispatcher::EmitExtF80ToFloat(bool Double, ARMEmitter::ForwardLabel* Slow) {
++  const uint32_t FractionBits = Double ? 52 : 23;
++  const uint32_t MaxExponent = Double ? 0x7FD : 0xFD;
++  const auto Size = Double ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
++  ARMEmitter::ForwardLabel NotNormal;
++  ARMEmitter::ForwardLabel Rare;
++  ARMEmitter::BackwardLabel Done;
++
++  mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++  str(TMP1.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
++
++  fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
++  umov<ARMEmitter::SubRegSize::i16Bit>(TMP2, VTMP1, 4);
++  and_(ARMEmitter::Size::i32Bit, TMP3, TMP2, 0x7FFF);
++  (void)tbz(TMP1, 63, &NotNormal);
++
++  // The result's exponent less one: the significand's leading one adds it back.
++  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x3000);
++  sub(ARMEmitter::Size::i32Bit, TMP3, TMP3, Double ? 0xC01 : 0xF81);
++  cmp(ARMEmitter::Size::i32Bit, TMP3, MaxExponent);
++  (void)b(ARMEmitter::Condition::CC_HS, &Rare);
++
++  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
++  lsr(ARMEmitter::Size::i64Bit, TMP4, TMP1, 63 - FractionBits);
++  add(ARMEmitter::Size::i64Bit, TMP4, TMP4, TMP3, ARMEmitter::ShiftType::LSL, FractionBits);
++  lsl(ARMEmitter::Size::i64Bit, TMP1, TMP1, FractionBits + 1);
++  // A carry out of the significand goes into the exponent.
++  EmitExtF80Round(Size);
++
++  (void)Bind(&Done);
++  orr(Size, TMP4, TMP4, TMP2, ARMEmitter::ShiftType::LSL, Double ? 63 : 31);
++  if (Double) {
++    fmov(ARMEmitter::Size::i64Bit, VTMP1.D(), TMP4);
++  } else {
++    fmov(ARMEmitter::Size::i32Bit, VTMP1.S(), TMP4);
++  }
++  ldr(TMP2.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
++  msr(ARMEmitter::SystemRegister::NZCV, TMP2);
++  ret();
++
++  (void)Bind(&NotNormal);
++  orr(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP3, &Rare);
++  lsr(ARMEmitter::Size::i32Bit, TMP2, TMP2, 15);
++  mov(ARMEmitter::Size::i64Bit, TMP4, ARMEmitter::Reg::zr);
++  (void)b(&Done);
++
++  (void)Bind(&Rare);
++  ldr(TMP2.W(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.flags[24]));
++  msr(ARMEmitter::SystemRegister::NZCV, TMP2);
++  (void)b(Slow);
++}
++
+ void Dispatcher::EmitF64Sin() {
+   F64SinHandlerAddress = GetCursorAddress<uint64_t>();
+ 
+@@ -2389,6 +2528,9 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
++    ARMEmitter::ForwardLabel Slow;
++    EmitExtF80ToFloat(false, &Slow);
++    (void)Bind(&Slow);
+     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+@@ -2410,6 +2552,9 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
++    ARMEmitter::ForwardLabel Slow;
++    EmitExtF80ToFloat(true, &Slow);
++    (void)Bind(&Slow);
+     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+@@ -2468,11 +2613,15 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+ 
+     FillF64Result();
+   } break;
+-  case FABI_I16_I16_F80_PTR: {
++  case FABI_I16_I16_F80_PTR:
++  case FABI_I16_I16_F80_TRUNC_PTR: {
+     // Linux Reg/Win32 Reg:
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
++    ARMEmitter::ForwardLabel Slow;
++    EmitExtF80ToInt(16, ABI == FABI_I16_I16_F80_TRUNC_PTR, &Slow);
++    (void)Bind(&Slow);
+     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+@@ -2489,11 +2638,15 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+ 
+     FillI16Result();
+   } break;
+-  case FABI_I32_I16_F80_PTR: {
++  case FABI_I32_I16_F80_PTR:
++  case FABI_I32_I16_F80_TRUNC_PTR: {
+     // Linux Reg/Win32 Reg:
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
++    ARMEmitter::ForwardLabel Slow;
++    EmitExtF80ToInt(32, ABI == FABI_I32_I16_F80_TRUNC_PTR, &Slow);
++    (void)Bind(&Slow);
+     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+@@ -2510,11 +2663,15 @@ uint64_t Dispatcher::GenerateABICall(FallbackABI ABI) {
+ 
+     FillI32Result();
+   } break;
+-  case FABI_I64_I16_F80_PTR: {
++  case FABI_I64_I16_F80_PTR:
++  case FABI_I64_I16_F80_TRUNC_PTR: {
+     // Linux Reg/Win32 Reg:
+     // tmp4 (x4/x13): FallbackHandler
+     // x30: return
+     // vtmp1 (v0/v16): source
++    ARMEmitter::ForwardLabel Slow;
++    EmitExtF80ToInt(64, ABI == FABI_I64_I16_F80_TRUNC_PTR, &Slow);
++    (void)Bind(&Slow);
+     SpillForABICall(CTX->HostFeatures.SupportsPreserveAllABI, TMP3, true);
+ 
+     ldrh(ARMEmitter::WReg::w0, STATE, offsetof(FEXCore::Core::CPUState, FCW));
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index ea676df82..d81e18033 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -114,6 +114,9 @@ private:
+   void EmitI32ToExtF80();
+   void EmitF32ToExtF80();
+   void EmitF64ToExtF80();
++  void EmitExtF80Round(ARMEmitter::Size Size);
++  void EmitExtF80ToInt(uint32_t Bits, bool Truncate, ARMEmitter::ForwardLabel* Slow);
++  void EmitExtF80ToFloat(bool Double, ARMEmitter::ForwardLabel* Slow);
+ 
+   // Shared label set for the LUT-based F64 log2 path used by both FYL2X and
+   // FYL2XP1. The pool is emitted once via EmitF64Log2Constants.
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
+index f203ba928..66b7c4625 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/InterpreterFallbacks.cpp
+@@ -23,11 +23,11 @@ void InterpreterOps::FillFallbackIndexPointers(Core::FallbackABIInfo* Info, uint
+                                      reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTINT>::handle4)};
+   Info[Core::OPINDEX_F80CVTINT_8] = {ABIHandlers[FABI_I64_I16_F80_PTR],
+                                      reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTINT>::handle8)};
+-  Info[Core::OPINDEX_F80CVTINT_TRUNC2] = {ABIHandlers[FABI_I16_I16_F80_PTR],
++  Info[Core::OPINDEX_F80CVTINT_TRUNC2] = {ABIHandlers[FABI_I16_I16_F80_TRUNC_PTR],
+                                           reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTINT>::handle2t)};
+-  Info[Core::OPINDEX_F80CVTINT_TRUNC4] = {ABIHandlers[FABI_I32_I16_F80_PTR],
++  Info[Core::OPINDEX_F80CVTINT_TRUNC4] = {ABIHandlers[FABI_I32_I16_F80_TRUNC_PTR],
+                                           reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTINT>::handle4t)};
+-  Info[Core::OPINDEX_F80CVTINT_TRUNC8] = {ABIHandlers[FABI_I64_I16_F80_PTR],
++  Info[Core::OPINDEX_F80CVTINT_TRUNC8] = {ABIHandlers[FABI_I64_I16_F80_TRUNC_PTR],
+                                           reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CVTINT>::handle8t)};
+   Info[Core::OPINDEX_F80CMP] = {ABIHandlers[FABI_I64_I16_F80_F80_PTR],
+                                 reinterpret_cast<uint64_t>(&FEXCore::CPU::OpHandlers<IR::OP_F80CMP>::handle)};
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/InterpreterOps.h b/FEXCore/Source/Interface/Core/Interpreter/InterpreterOps.h
+index 66ea1658a..bcf6ba6d8 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/InterpreterOps.h
++++ b/FEXCore/Source/Interface/Core/Interpreter/InterpreterOps.h
+@@ -24,6 +24,10 @@ enum FallbackABI {
+   FABI_I16_I16_F80_PTR,
+   FABI_I32_I16_F80_PTR,
+   FABI_I64_I16_F80_PTR,
++  // The three above for a conversion that truncates whatever FCW says. The JIT calls them alike.
++  FABI_I16_I16_F80_TRUNC_PTR,
++  FABI_I32_I16_F80_TRUNC_PTR,
++  FABI_I64_I16_F80_TRUNC_PTR,
+   FABI_I64_I16_F80_F80_PTR,
+   FABI_F80_I16_F80_PTR,
+   FABI_F80_I16_F80_F80_PTR,

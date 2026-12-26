@@ -1,0 +1,159 @@
+JIT: a spin on a lock's bit sleeps until the byte is written
+
+FEX_SPINWAIT, off by default: a loop on lock bts whose bit was set already
+arms the exclusive monitor on the byte and sleeps in wfe until it is written
+or the event stream ticks, in place of trying the atomic again.
+
+The cache's format: 65.
+
+On the M3 Max: nine threads on one lock held 300 ns take it 1.84 million
+times a second for 1.23; four forms of the bit, never two threads in the
+lock at once, none left behind. Elden Ring at its 60 fps cap (two cycles):
+59.0 against 59.35 fps, 1.4365 against 1.4406 J a frame, the CPU's time
+-1.9 %, its power +4.0 %, all within the spread. The instruction tests pass
+with it on.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 888f91666..d4684b9af 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -667,6 +667,14 @@
+           "reads them marks the return address on the call-ret stack, and any return that is not predicted makes them."
+         ]
+       },
++      "SpinWait": {
++        "Type": "bool",
++        "Default": "false",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "A thread that spins on `lock bts` of a taken lock sleeps until the lock's byte is written, and only then tries again."
++        ]
++      },
+       "LazyFloatMode": {
+         "Type": "bool",
+         "Default": "false",
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index bd261a47b..90755d050 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 64;
++  static constexpr uint16_t FormatVersion = 0x8000 | 65;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index b3f706418..2da2b4976 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -39,6 +39,33 @@ DEF_OP(WFET) {
+   wfet(TMP1);
+ }
+ 
++DEF_OP(SpinWaitBits) {
++  auto Op = IROp->C<IR::IROp_SpinWaitBits>();
++  const auto Mask = GetReg(Op->Mask);
++  const auto Addr = GetReg(Op->Addr);
++
++  ARMEmitter::BackwardLabel Wait;
++  ARMEmitter::ForwardLabel Done;
++
++  and_(ARMEmitter::Size::i32Bit, TMP1, GetReg(Op->Old), Mask);
++  (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Done);
++
++  // The exclusive load arms the monitor: the write that frees the lock ends the wfe. A waiter that repeated the locked operation instead
++  // would take the line from the holder, and wake the other waiters, each time.
++  (void)Bind(&Wait);
++  ldaxr(ARMEmitter::SubRegSize::i8Bit, TMP1, Addr);
++  and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, Mask);
++  (void)cbz(ARMEmitter::Size::i32Bit, TMP1, &Done);
++  wfe();
++  if (CTX->HostFeatures.ProcessFeatures.HostType != FEXCore::HostFeatures::HostTypeEnum::Linux) {
++    // The guest's jump back is where the thread can be suspended.
++    LoadSuspendDoorbell(TMP1);
++    (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &Done);
++  }
++  (void)b(&Wait);
++  (void)Bind(&Done);
++}
++
+ DEF_OP(GuestOpcode) {
+   auto Op = IROp->C<IR::IROp_GuestOpcode>();
+   // metadata
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 6e5dc8f7f..676b0041a 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -983,6 +983,12 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+     IRPair<IR::IROp_CondJump> CondJump_;
+     auto OP = Op->OP & 0xF;
+     auto Cond = DecodeNZCVCondition(OP);
++
++    // `lock bts [m], n; jb` back to it: a spin on a lock's bit
++    if (OP == 0x2 && LockedBTS.Next == Op->PC && LockedBTS.PC == Target && SpinWait()) {
++      _SpinWaitBits(LockedBTS.Old, LockedBTS.Mask, LockedBTS.Addr);
++    }
++
+     if (Cond) {
+       CondJump_ = CondJumpNZCV(*Cond);
+     } else {
+@@ -2893,7 +2899,9 @@ void OpDispatchBuilder::BTOp(OpcodeArgs, uint32_t SrcIndex, BTAction Action) {
+ 
+       if (DestIsLockedMem(Op)) {
+         HandledLock = true;
+-        Value = _AtomicFetchOr(OpSize::i8Bit, BitMask, LoadEffectiveAddress(this, Address, GetGPROpSize(), true));
++        Ref Byte = LoadEffectiveAddress(this, Address, GetGPROpSize(), true);
++        Value = _AtomicFetchOr(OpSize::i8Bit, BitMask, Byte);
++        LockedBTS = {Op->PC, Op->PC + Op->InstSize, Value, BitMask, Byte};
+       } else {
+         Value = _LoadMemGPRAutoTSO(OpSize::i8Bit, Address, OpSize::i8Bit);
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index fa1a584ff..8ceaf8cef 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -174,6 +174,8 @@ public:
+ 
+     // Need to clear any named constants that were cached.
+     ClearCachedNamedConstants();
++
++    LockedBTS = {};
+   }
+ 
+   IRPair<IROp_Jump> Jump() {
+@@ -1456,6 +1458,16 @@ private:
+   // Op's jump to Target, in the unit: looks at the suspend doorbell where it goes back in a loop that may wait
+   void LookForSuspend(X86Tables::DecodedOp Op, IRPair<IR::IROp_CondJump>& CondJump, uint64_t Target);
+ 
++  // The last `lock bts` on memory in the current block: its address, the next instruction's, what it read, its bit and its byte's address
++  struct {
++    uint64_t PC;
++    uint64_t Next;
++    Ref Old;
++    Ref Mask;
++    Ref Addr;
++  } LockedBTS {};
++
++  FEX_CONFIG_OPT(SpinWait, SPINWAIT);
+   FEX_CONFIG_OPT(ReducedPrecisionMode, X87REDUCEDPRECISION);
+   FEX_CONFIG_OPT(UndefinedFlagAcidTest, UNDEFINEDFLAGACIDTEST);
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 18c254a58..942c59e21 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -287,6 +287,11 @@
+         "Desc": ["This is a hint instruction that the CPU is likely to do a spin so it might want to pause to help out SMP",
+                  "Can be implemented as a NOP if necessary"]
+       },
++      "SpinWaitBits GPR:$Old, GPR:$Mask, GPR:$Addr": {
++        "HasSideEffects": true,
++        "Desc": ["Where Old has a bit of Mask, waits until the byte at Addr has none, asleep while the byte does not change",
++                 "For a spin on a locked operation: the guest's own loop repeats it afterwards. Leaves the flags alone"]
++      },
+       "WFET GPR:$Upper, GPR:$Lower": {
+         "HasSideEffects": true,
+         "Desc": [

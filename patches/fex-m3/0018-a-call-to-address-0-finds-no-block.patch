@@ -1,0 +1,111 @@
+LookupCache: a call to address 0 finds no block
+
+An empty L1 entry holds address 0, so the lookup of a call through a null
+pointer took the empty entry at index 0 for the block it wanted and branched
+to that entry's host address, 0, on the emulator's stack. The fault found no
+handler of the program's there, and the process died where Windows raises an
+access violation at 0 that the program may handle.
+
+The entry at index 0 now holds, while it is empty, an address that has another
+index.
+
+64 and 32 bit, under qemu: calls to address 0 under a vectored handler that
+goes on, before and after code ran and pages went: each faults at 0 and
+returns.
+
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 0b230306f..84125f1f9 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -58,6 +58,7 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+   // L1 Cache
+   L1Pointer = PageMemory + CODE_SIZE;
+   FEXCore::Allocator::VirtualName("FEXMem_Lookup_L1", reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
++  EmptyFirstL1Entry();
+ 
+   VirtualMemSize = ctx->Config.VirtualMemSize;
+ 
+@@ -90,6 +91,7 @@ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++  EmptyFirstL1Entry();
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index db5951c95..e001d4dd1 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -174,6 +174,12 @@ public:
+     return (Address ^ (Address << L1_FOLD_SHIFT)) / sizeof(LookupCacheEntry);
+   }
+ 
++  // The guest address that an empty L1 entry holds: one that has another entry, or a call to it would find the empty one. Zero does for all
++  // but its own, which a call through a null pointer looks at.
++  constexpr static uint64_t L1EmptyAddress(uint64_t Index) {
++    return Index ? 0 : ~0ULL;
++  }
++
+   LookupCache(FEXCore::Context::ContextImpl* CTX);
+   ~LookupCache();
+ 
+@@ -255,6 +261,7 @@ public:
+         if (CurrentL1Entries < MAX_L1_ENTRIES) {
+           // Entries whose address has the new mask bit set would be unreachable by InvalidateCache
+           FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(L1Pointer), CurrentL1Entries * sizeof(LookupCacheEntry), false);
++          EmptyFirstL1Entry();
+ 
+           CurrentL1Entries <<= 1;
+           L1PointerMask = CurrentL1Entries - 1;
+@@ -318,9 +325,10 @@ public:
+   // Invalidates L1/L2 for a given guest block
+   void InvalidateCache(uint64_t Address, const LookupCacheWriteLockToken& lk) {
+     // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address) & L1PointerMask];
++    const uint64_t Index = L1Index(Address) & L1PointerMask;
++    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[Index];
+     if (L1Entry.GuestCode == Address) {
+-      L1Entry.GuestCode = 0;
++      L1Entry.GuestCode = L1EmptyAddress(Index);
+       // Leave L1Entry.HostCode as is, so that concurrent lookups won't read a null pointer
+       // This is a soft guarantee for cross thread invalidation, as atomics are not used
+       // and it hasn't been thoroughly tested
+@@ -397,6 +405,12 @@ public:
+   }
+ 
+ private:
++  // The table's memory is zero, which is empty for every other entry.
++  void EmptyFirstL1Entry() {
++    FEXCore::Allocator::VirtualCommit(reinterpret_cast<void*>(L1Pointer), FEXCore::Utils::FEX_PAGE_SIZE);
++    reinterpret_cast<LookupCacheEntry*>(L1Pointer)[0].GuestCode = L1EmptyAddress(0);
++  }
++
+   void AddL1Entry(uint64_t GuestAddress, uint64_t HostCode) {
+     auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(GuestAddress) & L1PointerMask];
+     L1Entry.GuestCode = GuestAddress;
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index c4cadf40a..0883a05f6 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -80,6 +80,11 @@ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   }
+ }
+ 
++// Backs a part of a reserved region with zeroed memory that can be written before anything handles its faults.
++inline void VirtualCommit(void* Ptr, size_t Size) {
++  ::VirtualAlloc(Ptr, Size, MEM_COMMIT, PAGE_READWRITE);
++}
++
+ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
+   DWORD prot {PAGE_NOACCESS};
+ 
+@@ -127,6 +132,8 @@ inline void VirtualFree(void* Ptr, size_t Size) {
+ inline void VirtualDontNeed(void* Ptr, size_t Size, bool Recommit = true) {
+   ::madvise(reinterpret_cast<void*>(Ptr), Size, MADV_DONTNEED);
+ }
++inline void VirtualCommit(void* Ptr, size_t Size) { }
++
+ inline bool VirtualProtect(void* Ptr, size_t Size, ProtectOptions options) {
+   int prot {PROT_NONE};
+   if ((options & ProtectOptions::Read) == ProtectOptions::Read) {
