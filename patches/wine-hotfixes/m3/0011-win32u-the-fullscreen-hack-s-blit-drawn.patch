@@ -1,0 +1,613 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] win32u: the fullscreen hack's blit drawn, not computed
+
+Below the panel's resolution the hack scaled the game's image with a compute shader, so the host's images were storage
+images. Mesa does not compress those, and the display takes only linear and compressed ones: the compositor copied every
+frame. The plain blit is now one triangle into images that are only rendered to. FSR still computes.
+
+It samples at each pixel's centre: the old shader was half a source pixel off and blended the border with black. A present
+from a queue without graphics submits the blit on a graphics queue. The game's own images carry the list of their view
+formats, without which a mutable image is not compressed either.
+
+Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 fps (the panel's rate), 1 % low 62-63 -> 107-110,
+0.54-0.56 -> 0.51-0.53 J a frame.
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -333,6 +333,7 @@
+     VkSemaphore blit_finished;
+     VkImageView user_view, swapchain_view, fsr_view;
+     VkDescriptorSet descriptor_set, fsr_set;
++    VkFramebuffer framebuffer;
+ };
+ 
+ struct fs_comp_pipeline
+@@ -481,6 +482,7 @@
+     VkFormat format;
+     struct fs_hack_upscaler upscaler;
+ 
++    VkRenderPass render_pass;       /* the blit is drawn, not computed */
+     struct fs_comp_pipeline blit_pipeline;
+     struct fs_comp_pipeline fsr_easu_pipeline;
+     struct fs_comp_pipeline fsr_rcas_pipeline;
+@@ -3375,6 +3377,83 @@
+     0x0000005b, 0x00000021, 0x00040063, 0x00000056, 0x0000005a, 0x0000005b, 0x000100fd, 0x00010038,
+ };
+ 
++/* The drawn blit: one triangle over the whole image, sampled at each pixel's centre.
++
++#version 460
++
++layout(location = 0) out vec2 texcoord;
++
++void main()
++{
++    texcoord = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1) * 2.0;
++    gl_Position = vec4(texcoord * 2.0 - 1.0, 0.0, 1.0);
++}
++
++#version 460
++
++layout(binding = 0) uniform sampler2D source;
++layout(location = 0) in vec2 texcoord;
++layout(location = 0) out vec4 color;
++
++void main()
++{
++    color = textureLod(source, texcoord, 0.0);
++}
++
++*/
++static const uint32_t blit_vert_spv[] =
++{
++    0x07230203, 0x00010000, 0x0008000b, 0x0000002b, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0008000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000c, 0x0000001d,
++    0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000c, 0x0000000b, 0x0000002a,
++    0x00030047, 0x0000001b, 0x00000002, 0x00050048, 0x0000001b, 0x00000000, 0x0000000b, 0x00000000,
++    0x00050048, 0x0000001b, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x0000001b, 0x00000002,
++    0x0000000b, 0x00000003, 0x00050048, 0x0000001b, 0x00000003, 0x0000000b, 0x00000004, 0x00020013,
++    0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017,
++    0x00000007, 0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000003, 0x00000007, 0x0004003b,
++    0x00000008, 0x00000009, 0x00000003, 0x00040015, 0x0000000a, 0x00000020, 0x00000001, 0x00040020,
++    0x0000000b, 0x00000001, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x0004002b,
++    0x0000000a, 0x0000000e, 0x00000001, 0x0004002b, 0x00000006, 0x00000015, 0x40000000, 0x00040017,
++    0x00000017, 0x00000006, 0x00000004, 0x00040015, 0x00000018, 0x00000020, 0x00000000, 0x0004002b,
++    0x00000018, 0x00000019, 0x00000001, 0x0004001c, 0x0000001a, 0x00000006, 0x00000019, 0x0006001e,
++    0x0000001b, 0x00000017, 0x00000006, 0x0000001a, 0x0000001a, 0x00040020, 0x0000001c, 0x00000003,
++    0x0000001b, 0x0004003b, 0x0000001c, 0x0000001d, 0x00000003, 0x0004002b, 0x0000000a, 0x0000001e,
++    0x00000000, 0x0004002b, 0x00000006, 0x00000021, 0x3f800000, 0x0004002b, 0x00000006, 0x00000024,
++    0x00000000, 0x00040020, 0x00000028, 0x00000003, 0x00000017, 0x0005002c, 0x00000007, 0x0000002a,
++    0x00000021, 0x00000021, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
++    0x00000005, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x000500c7, 0x0000000a, 0x0000000f,
++    0x0000000d, 0x0000000e, 0x0004006f, 0x00000006, 0x00000010, 0x0000000f, 0x000500c3, 0x0000000a,
++    0x00000012, 0x0000000d, 0x0000000e, 0x0004006f, 0x00000006, 0x00000013, 0x00000012, 0x00050050,
++    0x00000007, 0x00000014, 0x00000010, 0x00000013, 0x0005008e, 0x00000007, 0x00000016, 0x00000014,
++    0x00000015, 0x0003003e, 0x00000009, 0x00000016, 0x0004003d, 0x00000007, 0x0000001f, 0x00000009,
++    0x0005008e, 0x00000007, 0x00000020, 0x0000001f, 0x00000015, 0x00050083, 0x00000007, 0x00000023,
++    0x00000020, 0x0000002a, 0x00050051, 0x00000006, 0x00000025, 0x00000023, 0x00000000, 0x00050051,
++    0x00000006, 0x00000026, 0x00000023, 0x00000001, 0x00070050, 0x00000017, 0x00000027, 0x00000025,
++    0x00000026, 0x00000024, 0x00000021, 0x00050041, 0x00000028, 0x00000029, 0x0000001d, 0x0000001e,
++    0x0003003e, 0x00000029, 0x00000027, 0x000100fd, 0x00010038,
++};
++
++static const uint32_t blit_frag_spv[] =
++{
++    0x07230203, 0x00010000, 0x0008000b, 0x00000015, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
++    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
++    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00000011, 0x00030010,
++    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000d,
++    0x00000021, 0x00000000, 0x00040047, 0x0000000d, 0x00000022, 0x00000000, 0x00040047, 0x00000011,
++    0x0000001e, 0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
++    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
++    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00090019, 0x0000000a,
++    0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
++    0x0000000b, 0x0000000a, 0x00040020, 0x0000000c, 0x00000000, 0x0000000b, 0x0004003b, 0x0000000c,
++    0x0000000d, 0x00000000, 0x00040017, 0x0000000f, 0x00000006, 0x00000002, 0x00040020, 0x00000010,
++    0x00000001, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x0004002b, 0x00000006,
++    0x00000013, 0x00000000, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
++    0x00000005, 0x0004003d, 0x0000000b, 0x0000000e, 0x0000000d, 0x0004003d, 0x0000000f, 0x00000012,
++    0x00000011, 0x00070058, 0x00000007, 0x00000014, 0x0000000e, 0x00000012, 0x00000002, 0x00000013,
++    0x0003003e, 0x00000009, 0x00000014, 0x000100fd, 0x00010038,
++};
++
+ static void destroy_pipeline(struct vulkan_device *device, struct fs_comp_pipeline *pipeline)
+ {
+     device->p_vkDestroyPipeline(device->host.device, pipeline->pipeline, NULL);
+@@ -3814,8 +3893,243 @@
+     return res;
+ }
+ 
++static VkResult create_draw_pipeline( struct vulkan_device *device, struct swapchain *swapchain, struct fs_comp_pipeline *pipeline )
++{
++    VkViewport viewport = {.width = swapchain->host_extents.width, .height = swapchain->host_extents.height, .maxDepth = 1.0f};
++    VkRect2D scissor = {.extent = swapchain->host_extents};
++    VkPipelineColorBlendAttachmentState blend_attachment =
++    {
++        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
++    };
++    VkPipelineShaderStageCreateInfo stages[2] =
++    {
++        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main"},
++        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main"},
++    };
++    VkPipelineVertexInputStateCreateInfo vertex_input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++    VkPipelineInputAssemblyStateCreateInfo input_assembly =
++    {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
++        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
++    };
++    VkPipelineViewportStateCreateInfo viewport_state =
++    {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
++        .viewportCount = 1,
++        .pViewports = &viewport,
++        .scissorCount = 1,
++        .pScissors = &scissor,
++    };
++    VkPipelineRasterizationStateCreateInfo rasterization =
++    {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
++        .polygonMode = VK_POLYGON_MODE_FILL,
++        .cullMode = VK_CULL_MODE_NONE,
++        .lineWidth = 1.0f,
++    };
++    VkPipelineMultisampleStateCreateInfo multisample =
++    {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
++        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
++    };
++    VkPipelineColorBlendStateCreateInfo blend =
++    {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
++        .attachmentCount = 1,
++        .pAttachments = &blend_attachment,
++    };
++    VkGraphicsPipelineCreateInfo pipeline_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
++        .stageCount = ARRAY_SIZE(stages),
++        .pStages = stages,
++        .pVertexInputState = &vertex_input,
++        .pInputAssemblyState = &input_assembly,
++        .pViewportState = &viewport_state,
++        .pRasterizationState = &rasterization,
++        .pMultisampleState = &multisample,
++        .pColorBlendState = &blend,
++        .renderPass = swapchain->render_pass,
++        .basePipelineIndex = -1,
++    };
++    VkPipelineLayoutCreateInfo layout_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1,
++        .pSetLayouts = &swapchain->descriptor_set_layout,
++    };
++    VkShaderModuleCreateInfo shader_info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    VkResult res;
++
++    if ((res = device->p_vkCreatePipelineLayout( device->host.device, &layout_info, NULL, &pipeline->pipeline_layout ))) return res;
++    pipeline_info.layout = pipeline->pipeline_layout;
++
++    shader_info.codeSize = sizeof(blit_vert_spv);
++    shader_info.pCode = blit_vert_spv;
++    if ((res = device->p_vkCreateShaderModule( device->host.device, &shader_info, NULL, &stages[0].module ))) return res;
++    shader_info.codeSize = sizeof(blit_frag_spv);
++    shader_info.pCode = blit_frag_spv;
++    if (!(res = device->p_vkCreateShaderModule( device->host.device, &shader_info, NULL, &stages[1].module )))
++        res = device->p_vkCreateGraphicsPipelines( device->host.device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline->pipeline );
++
++    device->p_vkDestroyShaderModule( device->host.device, stages[1].module, NULL );
++    device->p_vkDestroyShaderModule( device->host.device, stages[0].module, NULL );
++    return res;
++}
++
++static void destroy_draw_state( struct vulkan_device *device, struct swapchain *swapchain )
++{
++    for (uint32_t i = 0; i < swapchain->n_images; ++i)
++    {
++        struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
++
++        device->p_vkDestroyFramebuffer( device->host.device, hack->framebuffer, NULL );
++        hack->framebuffer = VK_NULL_HANDLE;
++        device->p_vkDestroyImageView( device->host.device, hack->swapchain_view, NULL );
++        hack->swapchain_view = VK_NULL_HANDLE;
++    }
++    destroy_pipeline( device, &swapchain->blit_pipeline );
++    device->p_vkDestroyRenderPass( device->host.device, swapchain->render_pass, NULL );
++    swapchain->render_pass = VK_NULL_HANDLE;
++    device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
++    swapchain->descriptor_pool = VK_NULL_HANDLE;
++    device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
++    swapchain->descriptor_set_layout = VK_NULL_HANDLE;
++    device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
++    swapchain->sampler = VK_NULL_HANDLE;
++}
++
++/* The blit as a draw: the host images are rendered to, which lets the driver compress them and the display
++ * scan them out so. An image that a compute shader writes stays uncompressed on some GPUs. */
++static VkResult init_draw_state( struct vulkan_device *device, struct swapchain *swapchain )
++{
++    VkFilter filter = fs_hack_is_integer() ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
++    VkSamplerCreateInfo sampler_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
++        .magFilter = filter,
++        .minFilter = filter,
++        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++        .maxAnisotropy = 1.0f,
++    };
++    VkDescriptorPoolSize pool_size = {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = swapchain->n_images};
++    VkDescriptorPoolCreateInfo pool_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++        .maxSets = swapchain->n_images,
++        .poolSizeCount = 1,
++        .pPoolSizes = &pool_size,
++    };
++    VkDescriptorSetLayoutBinding binding =
++    {
++        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++        .descriptorCount = 1,
++        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
++    };
++    VkDescriptorSetLayoutCreateInfo set_layout_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++        .bindingCount = 1,
++        .pBindings = &binding,
++    };
++    VkAttachmentDescription attachment =
++    {
++        .format = swapchain->format,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
++        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
++        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++        .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++    };
++    VkAttachmentReference color_reference = {.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
++    VkSubpassDescription subpass =
++    {
++        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
++        .colorAttachmentCount = 1,
++        .pColorAttachments = &color_reference,
++    };
++    VkRenderPassCreateInfo pass_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
++        .attachmentCount = 1,
++        .pAttachments = &attachment,
++        .subpassCount = 1,
++        .pSubpasses = &subpass,
++    };
++    VkResult res;
++
++    if ((res = device->p_vkCreateSampler( device->host.device, &sampler_info, NULL, &swapchain->sampler )) ||
++        (res = device->p_vkCreateDescriptorPool( device->host.device, &pool_info, NULL, &swapchain->descriptor_pool )) ||
++        (res = device->p_vkCreateDescriptorSetLayout( device->host.device, &set_layout_info, NULL, &swapchain->descriptor_set_layout )) ||
++        (res = device->p_vkCreateRenderPass( device->host.device, &pass_info, NULL, &swapchain->render_pass )) ||
++        (res = create_draw_pipeline( device, swapchain, &swapchain->blit_pipeline )))
++        goto fail;
++
++    for (uint32_t i = 0; i < swapchain->n_images; ++i)
++    {
++        struct fs_hack_image *hack = &swapchain->fs_hack_images[i];
++        VkDescriptorImageInfo source =
++        {
++            .sampler = swapchain->sampler,
++            .imageView = hack->user_view,
++            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++        };
++        VkWriteDescriptorSet write =
++        {
++            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .descriptorCount = 1,
++            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .pImageInfo = &source,
++        };
++        VkDescriptorSetAllocateInfo set_info =
++        {
++            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++            .descriptorPool = swapchain->descriptor_pool,
++            .descriptorSetCount = 1,
++            .pSetLayouts = &swapchain->descriptor_set_layout,
++        };
++        VkImageViewCreateInfo view_info =
++        {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++            .image = hack->swapchain_image,
++            .viewType = VK_IMAGE_VIEW_TYPE_2D,
++            .format = swapchain->format,
++            .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1},
++        };
++        VkFramebufferCreateInfo framebuffer_info =
++        {
++            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
++            .renderPass = swapchain->render_pass,
++            .attachmentCount = 1,
++            .pAttachments = &hack->swapchain_view,
++            .width = swapchain->host_extents.width,
++            .height = swapchain->host_extents.height,
++            .layers = 1,
++        };
++
++        if ((res = device->p_vkCreateImageView( device->host.device, &view_info, NULL, &hack->swapchain_view )) ||
++            (res = device->p_vkCreateFramebuffer( device->host.device, &framebuffer_info, NULL, &hack->framebuffer )) ||
++            (res = device->p_vkAllocateDescriptorSets( device->host.device, &set_info, &hack->descriptor_set )))
++            goto fail;
++        write.dstSet = hack->descriptor_set;
++        device->p_vkUpdateDescriptorSets( device->host.device, 1, &write, 0, NULL );
++    }
++
++    return VK_SUCCESS;
++
++fail:
++    ERR( "failed to create the blit's state, res %d\n", res );
++    destroy_draw_state( device, swapchain );
++    return res;
++}
++
+ static void destroy_fs_hack_image( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
+ {
++    device->p_vkDestroyFramebuffer( device->host.device, hack->framebuffer, NULL );
+     device->p_vkDestroyImageView( device->host.device, hack->user_view, NULL );
+     device->p_vkDestroyImageView(device->host.device, hack->swapchain_view, NULL);
+     device->p_vkDestroyImageView(device->host.device, hack->fsr_view, NULL);
+@@ -3840,6 +4154,24 @@
+     VkPhysicalDeviceMemoryProperties memProperties;
+     VkImageViewCreateInfo viewInfo = {0};
+     uint32_t count, i = 0, user_memory_type = -1;
++    VkFormat user_view_format, view_formats[16];
++    VkImageFormatListCreateInfo format_list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pViewFormats = view_formats};
++
++    /* Without the list of its view formats a mutable image cannot be compressed. An application that views its
++     * images in other formats gives the list for them, without it they may be viewed in any. */
++    user_view_format = swapchain->upscaler.is_fsr ? srgb_to_unorm(createinfo->imageFormat) : fs_hack_blit_view_format(createinfo->imageFormat);
++    if (createinfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)
++    {
++        const VkImageFormatListCreateInfo *list = find_next_struct( createinfo->pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO );
++
++        if (list && list->viewFormatCount && list->viewFormatCount < ARRAY_SIZE(view_formats))
++        {
++            memcpy( view_formats, list->pViewFormats, list->viewFormatCount * sizeof(*view_formats) );
++            format_list.viewFormatCount = list->viewFormatCount;
++        }
++    }
++    else view_formats[format_list.viewFormatCount++] = createinfo->imageFormat;
++    if (format_list.viewFormatCount) view_formats[format_list.viewFormatCount++] = user_view_format;
+ 
+     if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, NULL )))
+     {
+@@ -3896,6 +4228,9 @@
+         else if (createinfo->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)
+             imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+ 
++        if ((imageInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && format_list.viewFormatCount)
++            imageInfo.pNext = &format_list;
++
+         if ((res = device->p_vkCreateImage( device->host.device, &imageInfo, NULL, &hack->user_image )))
+         {
+             ERR( "vkCreateImage failed: %d\n", res );
+@@ -3966,7 +4301,7 @@
+         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+         viewInfo.image = swapchain->fs_hack_images[i].user_image;
+         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+-        viewInfo.format = swapchain->upscaler.is_fsr ? srgb_to_unorm(createinfo->imageFormat) : fs_hack_blit_view_format(createinfo->imageFormat);
++        viewInfo.format = user_view_format;
+         viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+         viewInfo.subresourceRange.baseMipLevel = 0;
+         viewInfo.subresourceRange.levelCount = 1;
+@@ -5611,6 +5946,14 @@
+     return found;
+ }
+ 
++static struct vulkan_queue *get_graphics_queue( struct vulkan_device *device )
++{
++    for (uint32_t i = 0; i < device->queue_count; i++)
++        if (device->queue_props[device->queues[i].info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT)
++            return &device->queues[i];
++    return NULL;
++}
++
+ /* Host layers such as MangoHud and the Steam overlay only see the host swapchain
+  * colorspace, and draw SDR colors into a pass-through HDR swapchain. Keep a native
+  * HDR10/scRGB colorspace when the host can present it, and only fall back to the
+@@ -5647,7 +5990,7 @@
+     BOOL presentation_owner, native_hdr, hdr_layer_override;
+     RECT client_rect;
+     VkResult res;
+-    BOOL lite;
++    BOOL lite, draw = FALSE;
+     float sharpness;
+ 
+     if (!NtUserIsWindow( surface->hwnd ))
+@@ -5699,10 +6042,12 @@
+     if (presentation_owner && !swapchain->fshack_unsupported &&
+         (swapchain->fshack_dpi = surface_get_fshack_dpi( surface )))
+     {
+-        if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
++        swapchain->upscaler.is_fsr = fs_hack_is_fsr(&lite, &sharpness);
++        draw = !swapchain->upscaler.is_fsr && get_graphics_queue( device ) &&
++               host_surface_supports_format( physical_device, surface, VK_FORMAT_B8G8R8A8_SRGB, create_info->imageColorSpace );
++        if (!draw && !(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
+             FIXME( "Swapchain does not support required VK_IMAGE_USAGE_STORAGE_BIT\n" );
+ 
+-        swapchain->upscaler.is_fsr = fs_hack_is_fsr(&lite, &sharpness);
+         swapchain->upscaler.fsr.lite = lite;
+         swapchain->upscaler.fsr.sharpness = sharpness;
+         swapchain->host_extents = capabilities.minImageExtent;
+@@ -5715,8 +6060,8 @@
+             swapchain->host_extents.height = client_rect.bottom - client_rect.top;
+         }
+         create_info_host.imageExtent = swapchain->host_extents;
+-        create_info_host.imageFormat = swapchain->upscaler.is_fsr ? VK_FORMAT_B8G8R8A8_SRGB: VK_FORMAT_B8G8R8A8_UNORM;
+-        create_info_host.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
++        create_info_host.imageFormat = swapchain->upscaler.is_fsr || draw ? VK_FORMAT_B8G8R8A8_SRGB: VK_FORMAT_B8G8R8A8_UNORM;
++        create_info_host.imageUsage = draw ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT;
+ 
+         swapchain->format = create_info_host.imageFormat;
+ 
+@@ -5928,7 +6273,7 @@
+             return res;
+         }
+ 
+-        if ((res = init_compute_state(device, swapchain)))
++        if ((res = draw ? init_draw_state( device, swapchain ) : init_compute_state( device, swapchain )))
+         {
+             ERR( "creating blit images failed: %d\n", res );
+             device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
+@@ -5940,8 +6285,9 @@
+             return res;
+         }
+ 
+-        WARN( "Enabled fullscreen hack on swapchain %p, scaling from %s -> %s\n", swapchain,
+-              debugstr_vkextent2d(&swapchain->extents), debugstr_vkextent2d(&swapchain->host_extents) );
++        WARN( "Enabled fullscreen hack on swapchain %p, scaling from %s -> %s, %s\n", swapchain,
++              debugstr_vkextent2d(&swapchain->extents), debugstr_vkextent2d(&swapchain->host_extents),
++              draw ? "drawn" : "computed" );
+     }
+ 
+     set_window_pixel_format( surface->hwnd, -1, TRUE );
+@@ -5985,6 +6331,7 @@
+         destroy_pipeline(device, &swapchain->blit_pipeline);
+         destroy_pipeline(device, &swapchain->fsr_easu_pipeline);
+         destroy_pipeline(device, &swapchain->fsr_rcas_pipeline);
++        device->p_vkDestroyRenderPass( device->host.device, swapchain->render_pass, NULL );
+         device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
+         device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
+         device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
+@@ -6646,6 +6993,54 @@
+     return VK_SUCCESS;
+ }
+ 
++static VkResult record_draw_cmd( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
++{
++    VkCommandBufferBeginInfo begin_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
++    };
++    VkRenderPassBeginInfo pass_info =
++    {
++        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
++        .renderPass = swapchain->render_pass,
++        .framebuffer = hack->framebuffer,
++        .renderArea = {.extent = swapchain->host_extents},
++    };
++    VkImageMemoryBarrier barrier = {0};
++    VkResult res;
++
++    TRACE( "recording draw command\n" );
++
++    device->p_vkBeginCommandBuffer( hack->cmd, &begin_info );
++
++    /* the present's semaphores order the application's rendering before, and the host's present after */
++    init_barrier( &barrier );
++    barrier.image = hack->user_image;
++    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
++                                    0, 0, NULL, 0, NULL, 1, &barrier );
++
++    device->p_vkCmdBeginRenderPass( hack->cmd, &pass_info, VK_SUBPASS_CONTENTS_INLINE );
++    device->p_vkCmdBindPipeline( hack->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, swapchain->blit_pipeline.pipeline );
++    device->p_vkCmdBindDescriptorSets( hack->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, swapchain->blit_pipeline.pipeline_layout,
++                                       0, 1, &hack->descriptor_set, 0, NULL );
++    device->p_vkCmdDraw( hack->cmd, 3, 1, 0, 0 );
++    device->p_vkCmdEndRenderPass( hack->cmd );
++
++    barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    barrier.srcAccessMask = 0;
++    barrier.dstAccessMask = 0;
++    device->p_vkCmdPipelineBarrier( hack->cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                    0, 0, NULL, 0, NULL, 1, &barrier );
++
++    if ((res = device->p_vkEndCommandBuffer( hack->cmd ))) ERR( "vkEndCommandBuffer: %d\n", res );
++    return res;
++}
++
+ /* Consume present waits once before all managed presents. */
+ static VkResult managed_present_consume_waits( struct vulkan_device *device, struct vulkan_queue *queue,
+                                                struct wine_managed_swapchain *managed,
+@@ -6960,6 +7355,13 @@
+     return VK_SUCCESS;
+ }
+ 
++static VkResult record_hack_cmd( struct vulkan_device *device, struct swapchain *swapchain, struct fs_hack_image *hack )
++{
++    if (swapchain->upscaler.is_fsr) return record_fsr_cmd( device, swapchain, hack );
++    if (swapchain->render_pass) return record_draw_cmd( device, swapchain, hack );
++    return record_compute_cmd( device, swapchain, hack );
++}
++
+ 
+ #define win32u_vk_find_struct(s, t) win32u_vk_find_struct_((void *)s, VK_STRUCTURE_TYPE_##t)
+ static void *win32u_vk_find_struct_(void *s, VkStructureType t)
+@@ -7009,7 +7411,7 @@
+ {
+     VkPresentInfoKHR present_info_data = *client_present_info;
+     VkPresentInfoKHR *present_info = &present_info_data;
+-    struct vulkan_queue *queue = vulkan_queue_from_handle( client_queue );
++    struct vulkan_queue *queue = vulkan_queue_from_handle( client_queue ), *blit_queue = queue;
+     struct vulkan_device *device = queue->device;
+     VkResult res = VK_ERROR_OUT_OF_HOST_MEMORY;
+     const VkSwapchainKHR *client_swapchains;
+@@ -7047,6 +7449,13 @@
+     memset( throttled, 0, present_info->swapchainCount * sizeof(*throttled) );
+     present_mode_info = find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR );
+ 
++    /* a drawn blit needs a graphics queue, whichever one presents */
++    if (!(device->queue_props[queue->info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT))
++    {
++        for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
++            if (swapchain_from_handle( present_info->pSwapchains[i] )->render_pass) blit_queue = get_graphics_queue( device );
++    }
++
+     for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
+     {
+         struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
+@@ -7055,20 +7464,21 @@
+         if (!swapchain->fshack_dpi) continue;
+         blit_sema = hack->blit_finished;
+ 
+-        if (!hack->cmd || hack->cmd_queue_idx != queue->info.queueFamilyIndex)
++        if (!hack->cmd || hack->cmd_queue_idx != blit_queue->info.queueFamilyIndex)
+         {
+-            if (hack->cmd) device->p_vkFreeCommandBuffers( queue->device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
+-            if (!(queue->device->queue_props[queue->info.queueFamilyIndex].queueFlags & VK_QUEUE_COMPUTE_BIT)) goto failed; /* TODO */
++            if (hack->cmd) device->p_vkFreeCommandBuffers( device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
++            if (!(device->queue_props[blit_queue->info.queueFamilyIndex].queueFlags &
++                  (swapchain->render_pass ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT))) goto failed; /* TODO */
+ 
+-            if (!(hack->cmd = create_hack_cmd( queue, swapchain, queue->info.queueFamilyIndex )) ||
+-                (swapchain->upscaler.is_fsr ? record_fsr_cmd(queue->device, swapchain, hack) : record_compute_cmd( queue->device, swapchain, hack )))
++            if (!(hack->cmd = create_hack_cmd( blit_queue, swapchain, blit_queue->info.queueFamilyIndex )) ||
++                record_hack_cmd( device, swapchain, hack ))
+             {
+-                device->p_vkFreeCommandBuffers( queue->device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
++                device->p_vkFreeCommandBuffers( device->host.device, swapchain->cmd_pools[hack->cmd_queue_idx], 1, &hack->cmd );
+                 hack->cmd = NULL;
+                 goto failed;
+             }
+ 
+-            hack->cmd_queue_idx = queue->info.queueFamilyIndex;
++            hack->cmd_queue_idx = blit_queue->info.queueFamilyIndex;
+         }
+ 
+         blit_cmds[blit_count++] = hack->cmd;
+@@ -7198,7 +7608,7 @@
+ 
+         /* Serialize with every other host-queue op (external sync). */
+         pthread_mutex_lock( &producer_device_lock );
+-        device->p_vkQueueSubmit( queue->host.queue, 1, &submit_info, VK_NULL_HANDLE );
++        device->p_vkQueueSubmit( blit_queue->host.queue, 1, &submit_info, VK_NULL_HANDLE );
+         pthread_mutex_unlock( &producer_device_lock );
+ 
+         present_info->waitSemaphoreCount = 1;
