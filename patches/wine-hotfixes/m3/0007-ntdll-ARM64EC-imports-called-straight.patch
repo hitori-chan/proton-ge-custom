@@ -3,8 +3,12 @@ ntdll: an ARM64EC library's imports called straight, behind WINE_EC_DIRECT_IMPOR
 Each import that ARM64EC code calls goes through the auxiliary import table, where the linker put a thunk that asks whether the target is
 ARM64EC code. Windows fills in the target itself once it has checked it; Wine never did. In Cyberpunk 2077 6 to 7 % of the CPU time was there.
 
+- Only the entries that the import descriptors list are looked at, as the loader resolves no others. An ARM64X library's table also has
+  entries for the other architecture alone, which still hold the offset of an import's name: read as an address, one ended the first x86-64
+  program of a launch wherever a longer environment left nothing mapped there.
 - An entry is filled only if its import leads to ARM64EC code (itself, or an unpatched export thunk) and both that page and the import table
   are read-only. Kernel32's plain jumps, syscall stubs and delay-loaded imports stay checked.
+- Nothing is read at an import's address before it is known to be an image's code.
 - It goes back to the thunk before NtProtectVirtualMemory (to a writable protection) or NtWriteVirtualMemory returns, so a hook is obeyed.
 - Another process's patch arrives by the cross-process list. A sender that finds no free entry asks for the heavy flush in place of dropping
   its message; the handler then takes every entry back.
@@ -60,10 +64,10 @@ index 2799544..483d90f 100644
  
  extern void *__os_arm64x_check_call;
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index 9e9a211..1b01b3e 100644
+index 9e9a211..63d08d5 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
-@@ -169,6 +169,8 @@ static BOOL send_cross_process_notification( HANDLE process, UINT id, const void
+@@ -169,6 +169,8 @@
          }
          RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
      }
@@ -72,16 +76,18 @@ index 9e9a211..1b01b3e 100644
      NtUnmapViewOfSection( GetCurrentProcess(), list );
      NtClose( section );
      return TRUE;
-@@ -294,6 +296,241 @@ static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec
-         *(void **)get_rva( module, rva ) = ptr;
+@@ -295,6 +297,309 @@
  }
  
-+/*******************************************************************
+ /*******************************************************************
 + *         Direct imports
 + *
 + * ARM64EC code calls an imported function through its module's auxiliary IAT. The linker points the entries at
 + * thunks that pass the regular IAT's address through the call checker. Where that address leads to ARM64EC code, the
 + * entry can hold the function's own address, and the call needs no check.
++ *
++ * Only the entries that the import descriptors list are looked at, as the loader resolves no others. An ARM64X module's
++ * IAT also has entries for the other architecture alone: they still hold the offset of an import's name.
 + *
 + * The check is what makes a hook work: x64 code hooks a function by patching its export thunk or the regular IAT. So
 + * an entry is direct only while neither can have changed: both are read-only when it is set, and the entry goes back to
@@ -122,33 +128,54 @@ index 9e9a211..1b01b3e 100644
 +    return !!(prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
 +}
 +
-+/* the ARM64EC code that a call to an imported address runs, NULL if it needs the call checker */
-+static void *get_direct_target( void *func )
++/* get the memory region of an address; info caches the last one asked for */
++static BOOL get_region( const void *addr, MEMORY_BASIC_INFORMATION *info )
++{
++    if ((char *)addr >= (char *)info->BaseAddress &&
++        (char *)addr < (char *)info->BaseAddress + info->RegionSize) return TRUE;
++    if (!NtQueryVirtualMemory( GetCurrentProcess(), addr, MemoryBasicInformation, info, sizeof(*info), NULL ))
++        return TRUE;
++    memset( info, 0, sizeof(*info) );
++    return FALSE;
++}
++
++/* whether an image has size bytes of code at an address, on pages that can be read and not written to */
++static BOOL is_image_code( const void *addr, SIZE_T size, MEMORY_BASIC_INFORMATION *info )
++{
++    return get_region( addr, info ) && info->State == MEM_COMMIT && info->Type == MEM_IMAGE &&
++           info->Protect == PAGE_EXECUTE_READ &&
++           (char *)addr + size <= (char *)info->BaseAddress + info->RegionSize;
++}
++
++/* the regions that the last imported function and its code were found in */
++struct target_regions
++{
++    MEMORY_BASIC_INFORMATION func;
++    MEMORY_BASIC_INFORMATION code;
++};
++
++/* the ARM64EC code that a call to an imported address runs, NULL if it needs the call checker.
++ * The address may be anything: nothing is read there before it is known to be an image's code. */
++static void *get_direct_target( void *func, struct target_regions *regions )
 +{
 +    INT offset;
 +    void *target;
 +
-+    if (RtlIsEcCode( (ULONG_PTR)func )) return func;
++    if (RtlIsEcCode( (ULONG_PTR)func ))
++        return is_image_code( func, sizeof(UINT), &regions->code ) ? func : NULL;
 +    if (!func || ((ULONG_PTR)func & 15)) return NULL;
++    if (!is_image_code( func, EXPORT_THUNK_SIZE, &regions->func )) return NULL;
 +    if (memcmp( func, export_thunk, sizeof(export_thunk) )) return NULL;
 +    memcpy( &offset, (char *)func + sizeof(export_thunk), sizeof(offset) );
 +    target = (char *)func + EXPORT_THUNK_SIZE + offset;
-+    return RtlIsEcCode( (ULONG_PTR)target ) ? target : NULL;
++    if (!RtlIsEcCode( (ULONG_PTR)target )) return NULL;
++    return is_image_code( target, sizeof(UINT), &regions->code ) ? target : NULL;
 +}
 +
-+/* whether a page can be written to, as of now; info caches the last region asked for */
++/* whether a page can be written to, as of now */
 +static BOOL is_writable_page( const void *addr, MEMORY_BASIC_INFORMATION *info )
 +{
-+    if ((char *)addr < (char *)info->BaseAddress ||
-+        (char *)addr >= (char *)info->BaseAddress + info->RegionSize)
-+    {
-+        if (NtQueryVirtualMemory( GetCurrentProcess(), addr, MemoryBasicInformation, info, sizeof(*info), NULL ))
-+        {
-+            memset( info, 0, sizeof(*info) );
-+            return TRUE;
-+        }
-+    }
-+    return info->State != MEM_COMMIT || is_writable_prot( info->Protect );
++    return !get_region( addr, info ) || info->State != MEM_COMMIT || is_writable_prot( info->Protect );
 +}
 +
 +static BOOL use_direct_imports(void)
@@ -168,24 +195,58 @@ index 9e9a211..1b01b3e 100644
 +    return enabled;
 +}
 +
-+/* the length of a module's IAT: the end of its last import (the directory's size is that of its pages) */
-+static ULONG get_iat_count( void *module, void **iat, ULONG size )
++/* a walk through the IAT entries that a module's import descriptors list, as import_dll() resolves them */
++struct import_walk
 +{
++    void                          *module;
++    void                         **iat;
 +    const IMAGE_IMPORT_DESCRIPTOR *descr;
-+    const IMAGE_THUNK_DATA *list;
-+    ULONG count = 0, end, dir_size;
++    const IMAGE_THUNK_DATA        *list;   /* NULL ahead of a descriptor's first entry */
++    SIZE_T                         index;  /* the entry's in the IAT */
++};
 +
-+    if (!(descr = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &dir_size ))) return 0;
-+    for ( ; descr->Name && descr->FirstThunk; descr++)
++static void start_import_walk( struct import_walk *walk, void *module, void **iat,
++                               const IMAGE_IMPORT_DESCRIPTOR *descr )
++{
++    walk->module = module;
++    walk->iat    = iat;
++    walk->descr  = descr;
++    walk->list   = NULL;
++}
++
++static BOOL next_import( struct import_walk *walk )
++{
++    if (walk->list)
 +    {
-+        void **first = get_rva( module, descr->FirstThunk );
-+
-+        if (first < iat || first >= iat + size / sizeof(*iat)) return 0;
-+        list = get_rva( module, descr->OriginalFirstThunk ? descr->OriginalFirstThunk : descr->FirstThunk );
-+        for (end = first - iat; list->u1.Ordinal; list++) end++;
-+        count = max( count, end );
++        walk->list++;
++        walk->index++;
++        if (walk->list->u1.Ordinal) return TRUE;
++        walk->descr++;
 +    }
-+    return count <= size / sizeof(*iat) ? count : 0;
++    for ( ; walk->descr->Name && walk->descr->FirstThunk; walk->descr++)
++    {
++        const IMAGE_IMPORT_DESCRIPTOR *descr = walk->descr;
++
++        walk->list  = get_rva( walk->module, descr->OriginalFirstThunk ? descr->OriginalFirstThunk : descr->FirstThunk );
++        walk->index = (void **)get_rva( walk->module, descr->FirstThunk ) - walk->iat;
++        if (walk->list->u1.Ordinal) return TRUE;
++    }
++    return FALSE;
++}
++
++/* the end of a module's last import in its IAT (the directory's size is that of its pages), 0 if one is outside it */
++static ULONG get_iat_count( void *module, void **iat, ULONG size, const IMAGE_IMPORT_DESCRIPTOR *descr )
++{
++    struct import_walk walk;
++    ULONG count = 0;
++
++    start_import_walk( &walk, module, iat, descr );
++    while (next_import( &walk ))
++    {
++        if (walk.index >= size / sizeof(*iat)) return 0;
++        count = max( count, walk.index + 1 );
++    }
++    return count;
 +}
 +
 +/*******************************************************************
@@ -196,12 +257,15 @@ index 9e9a211..1b01b3e 100644
 +void arm64ec_bind_imports( void *module )
 +{
 +    const IMAGE_ARM64EC_METADATA *metadata;
++    const IMAGE_IMPORT_DESCRIPTOR *descr;
 +    struct direct_imports *imports = NULL;
-+    MEMORY_BASIC_INFORMATION info = { 0 };
++    struct target_regions regions = { 0 };
++    MEMORY_BASIC_INFORMATION iat_info = { 0 }, info = { 0 };
++    struct import_walk walk;
 +    ULONG_PTR start = (ULONG_PTR)direct_start, end = (ULONG_PTR)direct_end;
 +    void **iat, **aux, *base, *target;
 +    void * const *thunks;
-+    ULONG i, count, direct = 0, size, protect_old;
++    ULONG i, count, listed = 0, direct = 0, size, protect_old;
 +    SIZE_T aux_size;
 +
 +    if (__os_arm64x_check_icall != arm64x_check_call) return;  /* the emulator's own imports */
@@ -209,7 +273,8 @@ index 9e9a211..1b01b3e 100644
 +    if (!(metadata = arm64ec_get_module_metadata( module ))) return;
 +    if (!metadata->AuxiliaryIAT || !metadata->AuxiliaryIATCopy) return;
 +    if (!(iat = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IAT, &size ))) return;
-+    if (!(count = get_iat_count( module, iat, size ))) return;
++    if (!(descr = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_IMPORT, &protect_old ))) return;
++    if (!(count = get_iat_count( module, iat, size, descr ))) return;
 +    aux    = get_rva( module, metadata->AuxiliaryIAT );
 +    thunks = get_rva( module, metadata->AuxiliaryIATCopy );
 +    if (memcmp( aux, thunks, count * sizeof(*aux) )) return;  /* not as the linker left it */
@@ -226,11 +291,15 @@ index 9e9a211..1b01b3e 100644
 +
 +    start = min( start, (ULONG_PTR)iat );
 +    end   = max( end, (ULONG_PTR)(iat + count) );
-+    for (i = 0; i < count; i++)
++    start_import_walk( &walk, module, iat, descr );
++    while (next_import( &walk ))
 +    {
-+        if (!get_direct_target( iat[i] )) continue;
-+        start = min( start, (ULONG_PTR)iat[i] );
-+        end   = max( end, (ULONG_PTR)iat[i] + EXPORT_THUNK_SIZE );
++        void *func = iat[walk.index];
++
++        listed++;
++        if (!get_direct_target( func, &regions )) continue;
++        start = min( start, (ULONG_PTR)func );
++        end   = max( end, (ULONG_PTR)func + EXPORT_THUNK_SIZE );
 +    }
 +    WritePointerRelease( &direct_start, (void *)start );
 +    WritePointerRelease( &direct_end, (void *)end );
@@ -240,10 +309,12 @@ index 9e9a211..1b01b3e 100644
 +    imports->count  = count;
 +    InterlockedExchangePointer( &imports->module, module );
 +
-+    for (i = 0; i < count; i++)
++    start_import_walk( &walk, module, iat, descr );
++    while (next_import( &walk ))
 +    {
++        i = walk.index;
 +        if (!RtlIsEcCode( (ULONG_PTR)thunks[i] )) continue;  /* not a function */
-+        if ((target = get_direct_target( iat[i] ))) WritePointerRelease( &aux[i], target );
++        if ((target = get_direct_target( iat[i], &regions ))) WritePointerRelease( &aux[i], target );
 +    }
 +    MemoryBarrier();
 +
@@ -256,11 +327,11 @@ index 9e9a211..1b01b3e 100644
 +        if (aux[i] == thunks[i]) continue;
 +        target = ReadPointerAcquire( &iat[i] );
 +        if ((ULONG_PTR)target >= start && (ULONG_PTR)target < end &&
-+            !is_writable_page( &iat[i], &info ) && !is_writable_page( target, &info ) &&
-+            ReadPointerAcquire( &iat[i] ) == target && get_direct_target( target ) == aux[i]) direct++;
++            !is_writable_page( &iat[i], &iat_info ) && !is_writable_page( target, &info ) &&
++            ReadPointerAcquire( &iat[i] ) == target && get_direct_target( target, &regions ) == aux[i]) direct++;
 +        else WritePointerRelease( &aux[i], thunks[i] );
 +    }
-+    TRACE( "%p: %lu of %lu imports are direct\n", module, direct, count );
++    TRACE( "%p: %lu of %lu imports are direct, %lu entries are in no list\n", module, direct, listed, count - listed );
 +}
 +
 +/*******************************************************************
@@ -311,10 +382,11 @@ index 9e9a211..1b01b3e 100644
 +    InterlockedDecrement( &direct_users );
 +}
 +
- /*******************************************************************
++/*******************************************************************
   *         arm64ec_update_hybrid_metadata
   */
-@@ -617,7 +854,7 @@ DEFINE_SYSCALL(NtWorkerFactoryWorkerReady, (HANDLE handle))
+ void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
+@@ -617,7 +922,7 @@
  DEFINE_SYSCALL(NtWriteFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
  DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
  DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
@@ -323,7 +395,7 @@ index 9e9a211..1b01b3e 100644
  DEFINE_SYSCALL(NtYieldExecution, (void))
  
  NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
-@@ -803,13 +1040,18 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
+@@ -803,13 +1108,18 @@
      NTSTATUS status;
  
      if (!enter_syscall_callback())
@@ -343,7 +415,7 @@ index 9e9a211..1b01b3e 100644
  
      if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                        *addr_ptr, *size_ptr, 2, new_prot, status );
-@@ -944,6 +1186,15 @@ NTSTATUS SYSCALL_API NtTerminateThread( HANDLE handle, LONG exit_code )
+@@ -944,6 +1254,15 @@
      return syscall_NtTerminateThread( handle, exit_code );
  }
  
@@ -359,7 +431,7 @@ index 9e9a211..1b01b3e 100644
  NTSTATUS SYSCALL_API NtUnmapViewOfSection( HANDLE process, void *addr )
  {
      BOOL is_current = RtlIsCurrentProcess( process );
-@@ -1047,14 +1298,9 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+@@ -1047,14 +1366,9 @@
  
      if (flush)
      {
@@ -376,7 +448,7 @@ index 9e9a211..1b01b3e 100644
      }
  
      while (entry)
-@@ -1075,6 +1321,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+@@ -1075,6 +1389,7 @@
              break;
          case CrossProcessPreVirtualProtect:
          case CrossProcessPostVirtualProtect:
