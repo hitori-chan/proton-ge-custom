@@ -1,0 +1,29 @@
+ARM64EC: the x87 words are kept over an exception and a suspend
+
+An ARM64 context has no place for the x87 control, status and tag words, and Wine's conversion leaves them zero. SyncThreadContext loaded
+the zeros into the thread. So after every exception that a handler continues from, and in every suspended thread that goes on, the x87
+stack was empty with its top at 0, and the control word was 0: rounding to nearest, single precision.
+
+Take them from the thread, as the flags that the context cannot carry already are.
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 87c15f5f9..09799defd 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -763,6 +763,16 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+ 
+   uint32_t StateEFlags = CTX->ReconstructCompactedEFLAGS(Thread, false, nullptr, 0, 0);
+   Context->EFlags = (Context->EFlags & ECValidEFlagsMask) | (StateEFlags & ~ECValidEFlagsMask);
++
++  // The x87 control, status and tag words are lost likewise: the context holds zeros.
++  const auto& State = Thread->CurrentFrame->State;
++  Context->FltSave.ControlWord = State.FCW;
++  Context->FltSave.StatusWord =
++    State.flags[FEXCore::X86State::X87FLAG_IE_LOC] | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
++    (State.flags[FEXCore::X86State::X87FLAG_C1_LOC] << 9) | (State.flags[FEXCore::X86State::X87FLAG_C2_LOC] << 10) |
++    (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C3_LOC] << 14);
++  Context->FltSave.TagWord = State.AbridgedFTW;
++
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+ 

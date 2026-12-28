@@ -1,0 +1,119 @@
+OpcodeDispatcher: state without a fixed register is stored before a stop
+
+DF, the MMX registers and the upper halves of the ymm registers live in the context, and a block keeps what it writes of them in temporaries
+until its end. An instruction that stops inside the block (a fault that a handler mends, a store into the page of the running code) runs
+again from the context and finds the old ones: `std; stosd` goes upwards, an upper half or an MMX register written just before is lost.
+
+Store what was written of them before each instruction that may stop. The values stay cached, so in most blocks this only brings forward the
+store at the end.
+
+Code size over the captured units of three games, host instructions, in brackets weighted by the profiles' samples: Elden Ring +0.009 %
+(+0.008), 11 of 6,062 units; Cyberpunk 2077 +0.012 % (+0.038), 15 of 6,676; Grim Dawn +0.001 % (+0.011), 3 of 1,580.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index c69b4e0be..c38d329c7 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -651,8 +651,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // that more explicitly later.
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+-        Thread->OpDispatcher->StartGuestOpcode(InstAddress - GuestRIP,
+-                                               ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo));
++        const bool MayStop = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
++        if (MayStop) {
++          Thread->OpDispatcher->StoreUnfixedState();
++        }
++
++        Thread->OpDispatcher->StartGuestOpcode(InstAddress - GuestRIP, ExtendedDebugInfo || MayStop);
+ 
+         if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 1351e8560..8776fb67c 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 70;
++  static constexpr uint16_t FormatVersion = 0x8000 | 71;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 18375ea91..2fdb9b42b 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1299,14 +1299,6 @@ public:
+       CalculateDeferredFlags();
+     }
+ 
+-    const auto GPRSize = GetGPROpSize();
+-    const auto VectorSize = GetGuestVectorLength();
+-
+-    // Write backwards. This is a heuristic to improve coalescing, since we
+-    // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
+-    // instructions like "add rax, 1". This hack will go away with clauses.
+-    uint64_t Bits = RegCache.Written;
+-
+     // We have an SRA only mode that exists as a hack to make register caching
+     // less aggressive. We should get rid of this once RA can take it.
+     uint64_t Mask = ~0ULL;
+@@ -1316,14 +1308,33 @@ public:
+       const uint64_t FPRMask = ((1ull << (FPR15Index - FPR0Index + 1)) - 1) << FPR0Index;
+ 
+       Mask &= (GPRMask | FPRMask);
+-      Bits &= Mask;
+     }
+ 
+     if (MMXOnly) {
+-      Mask &= ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
+-      Bits &= Mask;
++      Mask &= MMXMask;
+     }
+ 
++    StoreRegisterCache(Mask);
++    RegCache.Cached &= ~Mask;
++    RegCache.Partial &= ~Mask;
++  }
++
++  // Before an instruction that may stop: a handler sees the guest's state and the instruction runs again from it. DF, the MMX registers and
++  // the upper halves of the ymm registers have no fixed register to be read from, only their place in the context.
++  void StoreUnfixedState() {
++    StoreRegisterCache((1ull << DFIndex) | MMXMask | AVXHighMask);
++  }
++
++  // Stores what was written of the registers in the mask. They stay cached.
++  void StoreRegisterCache(uint64_t Mask) {
++    const auto GPRSize = GetGPROpSize();
++    const auto VectorSize = GetGuestVectorLength();
++
++    // Write backwards. This is a heuristic to improve coalescing, since we
++    // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
++    // instructions like "add rax, 1". This hack will go away with clauses.
++    uint64_t Bits = RegCache.Written & Mask;
++
+     while (Bits != 0) {
+       uint32_t Index = 63 - std::countl_zero(Bits);
+       Ref Value = RegCache.Value[Index];
+@@ -1373,8 +1384,6 @@ public:
+     }
+ 
+     RegCache.Written &= ~Mask;
+-    RegCache.Cached &= ~Mask;
+-    RegCache.Partial &= ~Mask;
+   }
+ 
+   IR::OpSize GetGPROpSize() const {
+@@ -2160,6 +2169,9 @@ private:
+   static const int AVXHigh0Index = 48;
+   static const int AVXHigh15Index = 63;
+ 
++  static constexpr uint64_t MMXMask = 0xFFull << MM0Index;
++  static constexpr uint64_t AVXHighMask = 0xFFFFull << AVXHigh0Index;
++
+   [[nodiscard]]
+   static uint32_t CacheIndexToContextOffset(int Index) {
+     switch (Index) {

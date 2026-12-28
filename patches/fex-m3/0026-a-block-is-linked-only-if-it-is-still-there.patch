@@ -1,0 +1,64 @@
+JIT: a block is linked only if it is still there
+
+ExitFunctionLink finds or compiles the target, drops the lock, takes it again and links the caller to what it had found. If the target was
+invalidated between the two, the link leads to dead code, and nothing cuts it: the invalidation has cut the links it knew. The caller then
+runs the old code until its own page is invalidated.
+
+Look the target up again under the lock that the link is made under. If it is gone, go back to the dispatcher at the target's address.
+It costs one look into the map for each link made.
+
+Seen as a guarded page that runs without its exception (Windows, 64 and 32 bit: one thread calls a function whose page another one guards
+again and again). With 0.5 ms added before the link, 4 to 34 of 1,600 to 3,200 guards fire without this change; with it, 1,200 to 1,500 of
+1,400 to 1,700. Without the added time no call ran behind a guard in 60,000 guards. All under qemu.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index a4c89c914..7d11ad35d 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -572,6 +572,20 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     }
+   }
+ 
++  // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
++  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
++
++  // Lock here is necessary to prevent simultaneous linking and delinking
++  auto lk = Thread->LookupCache->AcquireWriteLock();
++
++  // No lock was held since the block was found. If its code was invalidated meanwhile, nothing would ever cut a link to it.
++  const auto* Block = Thread->LookupCache->Shared->FindBlock(GuestRip, lk);
++  if (!Block) {
++    Frame->State.rip = GuestRip;
++    return Frame->Pointers.DispatcherLoopTop;
++  }
++  HostCode = Block->HostCode;
++
+   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
+   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+@@ -581,12 +595,6 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
+   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
+ 
+-  // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
+-  auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
+-
+-  // Lock here is necessary to prevent simultaneous linking and delinking
+-  auto lk = Thread->LookupCache->AcquireWriteLock();
+-
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index e001d4dd1..337ffd3a6 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -105,7 +105,7 @@ struct GuestToHostMap {
+       .first->second;
+   }
+ 
+-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
++  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheBaseLockToken&) {
+     auto HostCode = BlockList.find(Address);
+     if (HostCode == BlockList.end()) {
+       return nullptr;

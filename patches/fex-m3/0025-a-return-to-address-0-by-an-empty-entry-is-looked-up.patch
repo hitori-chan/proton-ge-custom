@@ -1,0 +1,112 @@
+JIT: a return to address 0 by an empty call-ret entry is looked up
+
+An entry of the call-ret stack that nothing was written to is <0, 0>, and so are those pushed for a call without a known return. It
+matches a return to address 0 and sent the host to address 0. On Linux the process died without its handler, on ARM64EC the handler ran with
+the emulator's stack pointer, and on WoW64 the thread hung once the entries of earlier calls were used up.
+
+Most of the stack is such entries: it is fresh or discarded memory, 4 MB a thread, so filling them with an address that no guest has would
+cost that memory. The fault is taken instead: a fault at host address 0 with an empty entry just popped goes on in the dispatcher with RIP
+0, which raises the guest's exception there. The code does not change. On ARM64EC only a fault on the emulator's stack counts, as the
+program's native code may call address 0 itself.
+
+return_to_null.cpp uses up the entries and returns to 0: the handler has to find RIP 0, the stack pointer and the registers.
+
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index 80a18f5ad..dfb49a050 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -114,6 +114,17 @@ struct alignas(FEXCore::Utils::FEX_PAGE_SIZE) InternalThreadState : public FEXCo
+   // The low address of the call-ret stack allocation (not including guard pages)
+   void* CallRetStackBase {};
+ 
++  // Whether a fault at PC is that of a return by an entry of the call-ret stack that nothing was written to. Most of the stack is such
++  // entries, all zero: they match a return to address 0 and say that its code is at host address 0. It has to be looked up instead.
++  bool IsReturnByEmptyEntry(uint64_t PC, uint64_t CallRetSP) const {
++    const auto Base = reinterpret_cast<uint64_t>(CallRetStackBase);
++    if (PC || CallRetSP % 16 || CallRetSP <= Base || CallRetSP > Base + CALLRET_STACK_SIZE) {
++      return false;
++    }
++    const auto* Entry = reinterpret_cast<const uint64_t*>(CallRetSP) - 2;
++    return !Entry[0] && !Entry[1];
++  }
++
+   uintptr_t JITGuardPage {};
+   uint64_t JITGuardOverflowArgument {};
+   FEXCore::UncheckedLongJump::JumpBuf RestartJump;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 74e6d575d..73982f01a 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -43,7 +43,7 @@ static void HandleSegfaultForCodeCacheFinalization(FEXCore::Core::InternalThread
+ }
+ 
+ // Handles segfaults from:
+-// - call-ret shadow stack overflow
++// - call-ret shadow stack overflow, and a return to address 0 by an entry of it that is empty
+ // - guest-side self-modifying code (SMC)
+ // - lazy loading of mapped code cache pages
+ bool SyscallHandler::HandleSegfault(FEX::HLE::ThreadStateObject* ThreadObject, int* SignalPtr, void* info, void* ucontext) {
+@@ -56,6 +56,11 @@ bool SyscallHandler::HandleSegfault(FEX::HLE::ThreadStateObject* ThreadObject, i
+     ArchHelpers::Context::SetArmReg(ucontext, 25, CallRetStackInfo.DefaultLocation);
+     return true;
+   }
++  if (Thread->IsReturnByEmptyEntry(ArchHelpers::Context::GetPc(ucontext), ArchHelpers::Context::GetArmReg(ucontext, 25))) {
++    Thread->CurrentFrame->State.rip = 0;
++    ArchHelpers::Context::SetPc(ucontext, Thread->CurrentFrame->Pointers.DispatcherLoopTop);
++    return true;
++  }
+ 
+   {
+     // Can't use the deferred signal lock in the SIGSEGV handler.
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index cb10b286a..87c15f5f9 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -920,6 +920,12 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+       return true;
+     }
+ 
++    // Native code that calls address 0 does it on the guest's stack
++    if (IsEmulatorStackAddress(CPUArea, NativeContext->Sp) &&
++        FEX::Windows::CallRetStack::HandleReturnByEmptyEntry(Thread, NativeContext->X17, NativeContext->Pc)) {
++      return true;
++    }
++
+     if (FEX::Windows::JITGuardPage::HandleJITGuardPage(Thread, reinterpret_cast<void*>(FaultAddress), NativeContext->X,
+                                                        reinterpret_cast<__uint128_t*>(NativeContext->V), &NativeContext->Pc)) {
+       return true;
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index 215591b39..99cd995b3 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -41,6 +41,16 @@ void DestroyThread(FEXCore::Core::InternalThreadState* Thread) {
+   ::VirtualFree(reinterpret_cast<void*>(CallRetStackInfo.AllocationBase), 0, MEM_RELEASE);
+ }
+ 
++// A fault at host address 0: a return by an entry that nothing was written to goes on in the dispatcher, which looks address 0 up.
++bool HandleReturnByEmptyEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t CallRetSPReg, uint64_t& PC) {
++  if (!Thread->IsReturnByEmptyEntry(PC, CallRetSPReg)) {
++    return false;
++  }
++  Thread->CurrentFrame->State.rip = 0;
++  PC = Thread->CurrentFrame->Pointers.DispatcherLoopTop;
++  return true;
++}
++
+ bool HandleAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t& CallRetSPReg) {
+   auto CallRetStackInfo = GetInfoThread(Thread);
+   if (Address >= CallRetStackInfo.AllocationBase && Address < CallRetStackInfo.AllocationEnd) {
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 4b791a6d4..e67bbd10b 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -924,7 +924,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+ 
+-    if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, Context->X25)) {
++    if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, Context->X25) ||
++        FEX::Windows::CallRetStack::HandleReturnByEmptyEntry(Thread, Context->X25, Context->Pc)) {
+       return true;
+     }
+ 

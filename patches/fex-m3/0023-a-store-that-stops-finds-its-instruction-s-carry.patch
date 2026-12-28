@@ -1,0 +1,79 @@
+OpcodeDispatcher: a store that stops finds the carry its instruction found
+
+setbe and seta turn the host's carry into the form that their condition reads, 32- and 64-bit inc and dec put the old carry back in the
+form of a subtraction, and the store to memory came after that. The mark of the instruction still told the form before it. A store that
+stopped, at a page a handler has to open or at one with code of the running unit, went back with the carry the other way round: after add,
+bt and the like setbe and seta stored the opposite byte, and inc and dec left the opposite carry.
+
+Such an instruction is marked again before its store where the form has changed. A mark is an entry in the unit's table: the code stays
+the same, while the store first, as adc has it, needs the result once more for the flags. adc, sbb and the rotates store first already,
+xadd and cmpxchg are done in one step, and what else turns the carry only writes registers.
+
+The disk cache holds the table, so its version goes up.
+
+restarted_instruction.cpp runs each instruction on a page without access, on a read-only one and beside its own code. On Windows 32 of
+the checks fail before, in 64 bit and in 32, none after.
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index bbdecb46a..6a1151209 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 68;
++  static constexpr uint16_t FormatVersion = 0x8000 | 69;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 676b0041a..b7a2fe3fb 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -639,6 +639,7 @@ void OpDispatchBuilder::SETccOp(OpcodeArgs) {
+     SrcCond = LoadPFRaw(true, ParityJumpIsJP(Op->OP & 0xf));
+   }
+ 
++  MarkCarryForStore(Op);
+   StoreResultGPR(Op, SrcCond);
+ }
+ 
+@@ -3592,6 +3593,7 @@ void OpDispatchBuilder::INCOp(OpcodeArgs) {
+   }
+ 
+   if (!IsLocked) {
++    MarkCarryForStore(Op);
+     StoreResultGPR(Op, Result);
+   }
+ }
+@@ -3633,6 +3635,7 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
+   }
+ 
+   if (!IsLocked) {
++    MarkCarryForStore(Op);
+     StoreResultGPR(Op, Result);
+   }
+ }
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 8ceaf8cef..18375ea91 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1513,6 +1513,17 @@ private:
+     _GuestOpcode(GuestEntryOffset, CFInverted);
+     MarkedCFInverted = CFInverted;
+   }
++  // Before the store of an instruction that reads the carry or keeps it, which may have turned it round since the mark. If the store stops,
++  // the instruction runs again and has to find its carry. The mark is an entry in the unit's table, no code.
++  void MarkCarryForStore(FEXCore::X86Tables::DecodedOp Op) {
++    if (Op->Dest.IsGPR()) {
++      return;
++    }
++    CalculateDeferredFlags();
++    if (MarkedCFInverted != CFInverted) {
++      MarkGuestOpcode();
++    }
++  }
+ 
+   fextl::map<uint64_t, JumpTargetInfo> JumpTargets;
+   bool HandledLock {false};

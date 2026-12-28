@@ -1,0 +1,425 @@
+x87StackOptimizationPass: the stack is stored before a stop
+
+A block keeps the x87 stack in temporaries and stores it at its end. An instruction that stops before that runs again with the old values,
+top and tags: `fld1; fistp [mem]` stores 0 after a fault that a handler mends.
+
+Write the stack back before each instruction that may stop. A write-back used to store every value it knew, the top and all tags, and to
+forget the addresses it had worked out. It now stores what changed since the one before it and keeps the addresses, the tags' bits and the
+tag word, moved along with the top as the slow path already did. A push or a pop costs 3 to 4 instructions then.
+
+In the MMX state the stack is in its place already, and a write-back would only drop the MMX registers from the cache, so there is none:
+a function of MMX code has the size it had (56 and 44 host instructions; 64 and 48 with a write-back in every state).
+
+Code size over the captured units of three games, host instructions, in brackets weighted by the profiles' samples: Elden Ring and
+Cyberpunk 2077 none; Grim Dawn +0.052 % (+0.140), 23 of 1,580 units. With every value stored each time it was +0.285 % (+0.672); with
+the changed ones only and nothing kept, in reduced precision, +0.117 % (+0.308) where it is now +0.050 % (+0.141).
+
+fld, fmul, fadd and fstp with memory operands cost 12 instructions more (92 to 104, in reduced precision 64 to 76). Storing the top and
+the tags once a block would save most of them, and is left alone: of the units with 90 % of the samples, none of Elden Ring's and
+Cyberpunk 2077's (2,467 and 2,711) has x87 code, and 30 of Grim Dawn's 474 have it with memory operands, with 0.57 % of the samples.
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+index 8776fb67c..0c2f86bce 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -260,7 +260,7 @@ namespace DiskCache {
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+   // The high bit is the fork's: upstream's own count must never name a cache that this code wrote.
+-  static constexpr uint16_t FormatVersion = 0x8000 | 71;
++  static constexpr uint16_t FormatVersion = 0x8000 | 72;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 2fdb9b42b..f129a6307 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1319,10 +1319,14 @@ public:
+     RegCache.Partial &= ~Mask;
+   }
+ 
+-  // Before an instruction that may stop: a handler sees the guest's state and the instruction runs again from it. DF, the MMX registers and
+-  // the upper halves of the ymm registers have no fixed register to be read from, only their place in the context.
++  // Before an instruction that may stop: a handler sees the guest's state and the instruction runs again from it. DF, the MMX registers,
++  // the upper halves of the ymm registers and the x87 stack have no fixed register to be read from, only their place in the context.
+   void StoreUnfixedState() {
+     StoreRegisterCache((1ull << DFIndex) | MMXMask | AVXHighMask);
++    // In the MMX state the stack is in its place already, and this would drop the MMX registers from the cache
++    if (CurrentHeader->HasX87 && MMXState == MMXState_X87) {
++      _SyncStackToSlow();
++    }
+   }
+ 
+   // Stores what was written of the registers in the mask. They stay cached.
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index f205097a1..0d4571ea7 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -29,6 +29,10 @@
+ // to the stack in a previous block, we move onto the slow path which loads and stores values to the stack
+ // registers.
+ // Once in a slow path, we won't return to the fast pass until the beginning of the following block.
++//
++// The values are written back at the end of the block and before each instruction that may stop (SYNCSTACKTOSLOW), for a handler and the
++// instruction that runs again find the stack only in the context. A write-back stores what changed since the one before it and leaves the
++// path as it is.
+ 
+ namespace FEXCore::IR {
+ 
+@@ -55,6 +59,7 @@ public:
+   struct StackSlotEntry final {
+     StackSlot Type = StackSlot::UNUSED;
+     T Value = T::Invalid;
++    bool Stored = false; // The context has the value and the tag
+   };
+ 
+   static constexpr uint8_t size = 8;
+@@ -109,7 +114,7 @@ public:
+     LogMan::Msg::DFmt("-- Stack");
+ 
+     for (size_t i = 0; i < buffer.size(); i++) {
+-      const auto& [Valid, Element] = buffer[i];
++      const auto& [Valid, Element, Stored] = buffer[i];
+       if (Valid == StackSlot::VALID) {
+         LogMan::Msg::DFmt("| ST{}: 0x{:x}", i, (uintptr_t)(Element.StackDataNode));
+       } else if (Valid == StackSlot::INVALID) {
+@@ -120,29 +125,11 @@ public:
+   }
+ 
+   void setTagInvalid(size_t Index) {
+-    buffer[Index].Type = StackSlot::INVALID;
+-  }
+-
+-  // Returns a mask to set in AbridgedTagWord
+-  uint8_t getValidMask() const {
+-    uint8_t Mask = 0;
+-    for (size_t i = 0; i < buffer.size(); i++) {
+-      if (buffer[i].Type == StackSlot::VALID) {
+-        Mask |= 1U << i;
+-      }
+-    }
+-    return Mask;
++    buffer[Index] = {StackSlot::INVALID, T::Invalid};
+   }
+ 
+-  // Returns a mask to set in AbridgedTagWord
+-  uint8_t getInvalidMask() const {
+-    uint8_t Mask = 0;
+-    for (size_t i = 0; i < buffer.size(); i++) {
+-      if (buffer[i].Type == StackSlot::INVALID) {
+-        Mask |= 1U << i;
+-      }
+-    }
+-    return Mask;
++  void setStored(size_t Index) {
++    buffer[Index].Stored = true;
+   }
+ 
+ private:
+@@ -274,6 +261,8 @@ private:
+   // Update Top value in slow path for a pop
+   void UpdateTopForPop_Slow(bool InvalidateTag = true);
+   void UpdateTopForPush_Slow();
++  // Makes the value at Offset the top. The caches move along with it.
++  void MoveTop_Slow(uint8_t Offset);
+   // Synchronizes the current simulated stack with the actual values.
+   // Returns a new value for Top, that's synchronized between the simulated stack
+   // and the actual FPU stack.
+@@ -282,9 +271,10 @@ private:
+   void MigrateToSlowPathIf(bool ShouldMigrate);
+   // Top Cache Management
+   Ref GetTopWithCache_Slow();
+-  Ref GetOffsetTopWithCache_Slow(uint8_t Offset, bool Reverse = false);
++  Ref GetOffsetTopWithCache_Slow(uint8_t Offset);
+   Ref GetOffsetTopAddressWithCache_Slow(uint8_t Offset);
+-  void SetTopWithCache_Slow(Ref Value);
++  // 1 << (Top + Offset), an entry's bit in the tag word
++  Ref GetOffsetTagBitWithCache_Slow(uint8_t Offset);
+   Ref GetX87ValidTag_Slow(uint8_t Offset);
+   // Resets fields to initial values
+   void Reset();
+@@ -337,7 +327,7 @@ private:
+   // If slowpath is false, then TopCache is nullptr.
+   bool FlushTopPending = false;
+   std::array<bool, 8> FlushValuesPending {};
+-  bool FlushValidPending = false;
++  std::array<bool, 8> FlushValidPending {};
+   void FlushCachedRegs();
+ 
+   Ref GetFTW();
+@@ -345,6 +335,7 @@ private:
+   Ref FTWCached {};
+   std::array<Ref, 8> TopOffsetCache {};
+   std::array<Ref, 8> TopOffsetAddressCache {};
++  std::array<Ref, 8> TagBitCache {};
+   std::array<Ref, 8> TopValueCache {};
+   std::array<StackSlot, 8> TopValidCache {};
+ 
+@@ -372,6 +363,7 @@ inline void X87StackOptimization::InvalidateCachedRegs() {
+   FTWCached = {};
+   TopOffsetCache.fill(nullptr);
+   TopOffsetAddressCache.fill(nullptr);
++  TagBitCache.fill(nullptr);
+   TopValueCache.fill(nullptr);
+   TopValidCache.fill(StackSlot::UNUSED);
+ }
+@@ -409,11 +401,7 @@ inline Ref X87StackOptimization::GetTopWithCache_Slow() {
+   return TopOffsetCache[0];
+ }
+ 
+-inline Ref X87StackOptimization::GetOffsetTopWithCache_Slow(uint8_t Offset, bool Reverse) {
+-  if (Reverse) {
+-    Offset = 8 - Offset;
+-  }
+-
++inline Ref X87StackOptimization::GetOffsetTopWithCache_Slow(uint8_t Offset) {
+   Offset &= 7;
+ 
+   if (TopOffsetCache[Offset]) {
+@@ -441,10 +429,11 @@ inline Ref X87StackOptimization::GetOffsetTopAddressWithCache_Slow(uint8_t Offse
+   return TopOffsetAddressCache[Offset];
+ }
+ 
+-inline void X87StackOptimization::SetTopWithCache_Slow(Ref Value) {
+-  InvalidateCachedRegs();
+-  TopOffsetCache[0] = Value;
+-  FlushTopPending = true;
++inline Ref X87StackOptimization::GetOffsetTagBitWithCache_Slow(uint8_t Offset) {
++  if (!TagBitCache[Offset]) {
++    TagBitCache[Offset] = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(Offset));
++  }
++  return TagBitCache[Offset];
+ }
+ 
+ inline Ref X87StackOptimization::GetFTW() {
+@@ -456,7 +445,7 @@ inline Ref X87StackOptimization::GetFTW() {
+ 
+ inline void X87StackOptimization::SetX87ValidTag(uint8_t Offset, bool Valid) {
+   TopValidCache[Offset] = Valid ? StackSlot::VALID : StackSlot::INVALID;
+-  FlushValidPending = true;
++  FlushValidPending[Offset] = true;
+ }
+ 
+ inline Ref X87StackOptimization::GetX87ValidTag_Slow(uint8_t Offset) {
+@@ -492,7 +481,7 @@ inline Ref X87StackOptimization::RotateRight8(uint32_t V, Ref Amount) {
+ }
+ 
+ inline std::optional<X87StackOptimization::StackMemberInfo> X87StackOptimization::MigrateToSlowPath_IfInvalid(uint8_t Offset) {
+-  const auto& [Valid, StackMember] = StackData.top(Offset);
++  const auto& [Valid, StackMember, Stored] = StackData.top(Offset);
+   MigrateToSlowPathIf(Valid != StackSlot::VALID);
+   if (Valid == StackSlot::VALID) {
+     return StackMember;
+@@ -573,40 +562,33 @@ void X87StackOptimization::HandleBinopStack(IROps Op64, bool VFOp64, IROps Op80,
+   HandleBinopValue(Op64, VFOp64, Op80, DestStackOffset, StackOffset2 != DestStackOffset, StackOffset1, StackNode, Reverse);
+ }
+ 
+-inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
+-  const auto PopContainer = [](auto& container) {
+-    const auto begin = std::begin(container);
+-    std::rotate(begin, std::next(begin), std::end(container));
++inline void X87StackOptimization::MoveTop_Slow(uint8_t Offset) {
++  Offset &= 7;
++  GetOffsetTopWithCache_Slow(Offset);
++
++  const auto Rotate = [Offset](auto& container) {
++    std::rotate(std::begin(container), std::begin(container) + Offset, std::end(container));
+   };
++  Rotate(TopOffsetCache);
++  Rotate(TopOffsetAddressCache);
++  Rotate(TagBitCache);
++  Rotate(TopValueCache);
++  Rotate(FlushValuesPending);
++  Rotate(TopValidCache);
++  Rotate(FlushValidPending);
++  FlushTopPending = true;
++}
+ 
++inline void X87StackOptimization::UpdateTopForPop_Slow(bool InvalidateTag) {
+   if (InvalidateTag) {
+     SetX87ValidTag(0, false);
+   }
+ 
+-  // Pop the top of the x87 stack
+-  GetOffsetTopWithCache_Slow(1);
+-  PopContainer(TopOffsetCache);
+-  PopContainer(TopOffsetAddressCache);
+-  PopContainer(TopValueCache);
+-  PopContainer(FlushValuesPending);
+-  PopContainer(TopValidCache);
+-  FlushTopPending = true;
++  MoveTop_Slow(1);
+ }
+ 
+ inline void X87StackOptimization::UpdateTopForPush_Slow() {
+-  const auto PushContainer = [](auto& container) {
+-    const auto end = std::end(container);
+-    std::rotate(std::begin(container), std::prev(end), end);
+-  };
+-
+-  // Push the top of the x87 stack
+-  GetOffsetTopWithCache_Slow(1, true);
+-  PushContainer(TopOffsetCache);
+-  PushContainer(TopOffsetAddressCache);
+-  PushContainer(TopValueCache);
+-  PushContainer(FlushValuesPending);
+-  PushContainer(TopValidCache);
+-  FlushTopPending = true;
++  MoveTop_Slow(7);
+ }
+ 
+ void X87StackOptimization::FlushCachedRegs() {
+@@ -625,56 +607,45 @@ void X87StackOptimization::FlushCachedRegs() {
+     }
+   }
+ 
+-  if (FlushValidPending) {
+-    uint8_t ValidMask = 0;
+-    uint8_t InvalidMask = 0;
+-    for (auto It = TopValidCache.rbegin(); It != TopValidCache.rend(); It++) {
+-      ValidMask <<= 1;
+-      InvalidMask <<= 1;
+-      if (*It == StackSlot::VALID) {
+-        ValidMask |= 1;
+-      } else if (*It == StackSlot::INVALID) {
+-        InvalidMask |= 1;
+-      }
++  uint8_t ValidMask = 0;
++  uint8_t InvalidMask = 0;
++  for (size_t i = 0; i < TopValidCache.size(); i++) {
++    if (FlushValidPending[i]) {
++      (TopValidCache[i] == StackSlot::VALID ? ValidMask : InvalidMask) |= 1U << i;
++      FlushValidPending[i] = false;
+     }
++  }
+ 
+-    if (ValidMask || InvalidMask) {
+-      Ref NewFTW = [&]() {
+-        if (ValidMask == 0xff || InvalidMask == 0xff) {
+-          // If InvalidMask == 0xff then ValidMask = 0
+-          return GetConstant(ValidMask);
+-        } else {
+-          Ref NewFTW = GetFTW();
+-          Ref RotAmount {};
+-          if (std::popcount(ValidMask) == 1) {
+-            uint8_t BitIdx = std::countr_zero(ValidMask);
+-            Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(BitIdx));
+-            NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RegMask);
+-          } else if (ValidMask) {
+-            RotAmount = IREmit->_Sub(OpSize::i32Bit, GetConstant(8), GetTopWithCache_Slow());
+-            // perform a rotate right on mask by top
+-            NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RotateRight8(ValidMask, RotAmount));
+-          }
++  if (ValidMask || InvalidMask) {
++    Ref NewFTW = [&]() {
++      if (ValidMask == 0xff || InvalidMask == 0xff) {
++        // If InvalidMask == 0xff then ValidMask = 0
++        return GetConstant(ValidMask);
++      } else {
++        Ref NewFTW = GetFTW();
++        Ref RotAmount {};
++        if (std::popcount(ValidMask) == 1) {
++          NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, GetOffsetTagBitWithCache_Slow(std::countr_zero(ValidMask)));
++        } else if (ValidMask) {
++          RotAmount = IREmit->_Sub(OpSize::i32Bit, GetConstant(8), GetTopWithCache_Slow());
++          // perform a rotate right on mask by top
++          NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RotateRight8(ValidMask, RotAmount));
++        }
+ 
+-          if (std::popcount(InvalidMask) == 1) {
+-            uint8_t BitIdx = std::countr_zero(InvalidMask);
+-            Ref RegMask = IREmit->_Lshl(OpSize::i32Bit, GetConstant(1), GetOffsetTopWithCache_Slow(BitIdx));
+-            NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, RegMask);
+-          } else if (InvalidMask) {
+-            if (!RotAmount) {
+-              RotAmount = IREmit->_Sub(OpSize::i32Bit, GetConstant(8), GetTopWithCache_Slow());
+-            }
+-            NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, RotateRight8(InvalidMask, RotAmount));
++        if (std::popcount(InvalidMask) == 1) {
++          NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, GetOffsetTagBitWithCache_Slow(std::countr_zero(InvalidMask)));
++        } else if (InvalidMask) {
++          if (!RotAmount) {
++            RotAmount = IREmit->_Sub(OpSize::i32Bit, GetConstant(8), GetTopWithCache_Slow());
+           }
+-          return NewFTW;
++          NewFTW = IREmit->_Andn(OpSize::i32Bit, NewFTW, RotateRight8(InvalidMask, RotAmount));
+         }
+-      }();
+-
+-      IREmit->_StoreContextGPR(OpSize::i8Bit, NewFTW, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
+-      FTWCached = NewFTW;
+-    }
++        return NewFTW;
++      }
++    }();
+ 
+-    FlushValidPending = false;
++    IREmit->_StoreContextGPR(OpSize::i8Bit, NewFTW, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
++    FTWCached = NewFTW;
+   }
+ }
+ 
+@@ -688,11 +659,8 @@ Ref X87StackOptimization::SynchronizeStackValues() {
+ 
+   // Store new top which is now the original top minus recorded top offset
+   // Careful with underflow wraparound.
+-  const auto TopOffset = StackData.TopOffset;
+-
+-  if (TopOffset != 0) {
+-    Ref NewTop = GetOffsetTopWithCache_Slow(TopOffset, true);
+-    SetTopWithCache_Slow(NewTop);
++  if (StackData.TopOffset != 0) {
++    MoveTop_Slow(8 - StackData.TopOffset);
+   }
+   StackData.TopOffset = 0;
+ 
+@@ -701,22 +669,16 @@ Ref X87StackOptimization::SynchronizeStackValues() {
+   // stack to the respective mmX register.
+   Ref TopValue = GetTopWithCache_Slow();
+   for (size_t i = 0; i < StackData.size; ++i) {
+-    const auto& [Valid, StackMember] = StackData.top(i);
++    const auto& [Valid, StackMember, Stored] = StackData.top(i);
+ 
++    if (Valid == StackSlot::UNUSED || Stored) {
++      continue;
++    }
+     if (Valid == StackSlot::VALID) {
+       StoreStackValueAtOffset_Slow(StackMember.StackDataNode, i, false);
+     }
+-  }
+-  { // Set valid tags
+-    uint8_t ValidMask = StackData.getValidMask();
+-    uint8_t InvalidMask = StackData.getInvalidMask();
+-    for (auto& Elem : TopValidCache) {
+-      Elem = (ValidMask & 1) ? StackSlot::VALID : ((InvalidMask & 1) ? StackSlot::INVALID : StackSlot::UNUSED);
+-
+-      ValidMask >>= 1;
+-      InvalidMask >>= 1;
+-    }
+-    FlushValidPending = true;
++    SetX87ValidTag(i, Valid == StackSlot::VALID);
++    StackData.setStored(i);
+   }
+ 
+   return TopValue;
+@@ -926,7 +888,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+         } else { // invalidate all
+           if (SlowPath) {
+             TopValidCache.fill(StackSlot::INVALID);
+-            FlushValidPending = true;
++            FlushValidPending.fill(true);
+           } else {
+             for (size_t i = 0; i < StackData.size; i++) {
+               StackData.setTagInvalid(i);
+@@ -1065,8 +1027,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+           break;
+         }
+ 
+-        const auto [ValidTop, StackMemberTop] = StackData.top(0);
+-        const auto [ValidOffset, StackMemberOffset] = StackData.top(Offset);
++        const auto [ValidTop, StackMemberTop, StoredTop] = StackData.top(0);
++        const auto [ValidOffset, StackMemberOffset, StoredOffset] = StackData.top(Offset);
+ 
+         if (ValidTop != StackSlot::VALID || ValidOffset != StackSlot::VALID) {
+           // Slow path: do actual memory operations

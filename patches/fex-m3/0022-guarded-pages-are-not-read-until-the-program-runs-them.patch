@@ -1,0 +1,617 @@
+Windows: guarded pages are not read until the program runs them
+
+FlagLookAhead reads the target of a direct call whether or not the program goes there, the decoder a near forward jump's, and the disk cache
+hashes what either has read. All three asked the tracker whether a page is executable, and a page under PAGE_GUARD was. The read took the
+guard away and raised STATUS_GUARD_PAGE_VIOLATION in the middle of a compile, on the emulator's stack with its locks held: a 64-bit
+program's handler saw an address of FEX's and the process died, a 32-bit one hung.
+
+Guarded pages have a list of their own now and are not executable to the decoder:
+
+- When a protection that forbids reading is set, the pages leave the executable ones and their code goes before the change, not after it, so
+  that no other thread's compile still reads them. If the system refuses the change, the lists get back what was taken: read back from the
+  system, a page whose writes are trapped would look as if the program had made it read-only. What was compiled in between goes.
+- An execution that meets one takes the guard away, as the processor does, and raises the guard's exception at the instruction.
+- A second thread that runs into the same page finds it executable: nothing is raised, it goes back to the dispatcher and on at its
+  instruction. For that the handler of the JIT's own faults may return. It asks for the address that the decoder asked for, not for the
+  page: an image's code ends within one. So the decoder gets a byte further each time, and a thread that still comes back 64 times with no
+  protection changed gets its exception. An instruction of more than 15 bytes, which the decoder reports the same way, is raised at once.
+- The fault is for the first byte that could not be read. An instruction split over a page's end was reported at its own address if it was
+  none with zeros for the rest (VEX, 0F 3A): the guard of the next page would have stayed, and the fault come again for ever.
+- In 64 bit the system's callbacks are off while that handler works. Unlinking a block flushes the instruction cache, whose callback
+  invalidates the range too: with a second caller already linked to the page, the thread waited for its own lock.
+- A guard that a data access took away nobody tells of: the page's protection is asked again when its code is wanted, but not from the
+  request of a change to its end, when the system may still show the old one.
+
+The disk cache copied all bytes from a unit's first to its last, a page between two of its blocks that cannot be read among them. It copies
+what was decoded; nothing but the validation's report reads the copy.
+
+guarded_code.cpp: a call not taken to a guarded page below, above and across the page's end, a page guarded or made unreadable after its
+code ran, a guarded page that runs, two threads that run into one, a function on both sides of a page that cannot be read, instructions that
+end in a page that cannot run or are too long, and a refused change. Before: a crash in 64 bit, a hang in 32. Now right in both, on a cold
+and a warm disk cache. A jump past the end of a DLL's code was tried by hand.
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index 667a5bbe3..9bde224e7 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -1251,7 +1251,10 @@ namespace DiskCache {
+       }
+     }
+ 
+-    memcpy(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size());
++    // Only what was decoded: a page between two blocks may not be readable.
++    for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
++      memcpy(BlobData + GuestCodeOffset + ExactGuestCodeExtents[i], GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
++    }
+ 
+     MesaFOZ::foz_payload_key Key = {};
+     {
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 97db6acb3..67d44d7e7 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -423,8 +423,12 @@ void Dispatcher::EmitDispatcher() {
+     if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
+       GenerateIndirectRuntimeCall<void, void*, void*>(ARMEmitter::Reg::r2);
+     } else {
+-      br(ARMEmitter::Reg::r2);
++      blr(ARMEmitter::Reg::r2);
+     }
++
++    // It comes back only where nothing was raised: the instruction is looked up again.
++    FillStaticRegs();
++    (void)b(&LoopTop);
+   }
+ 
+   {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index c1be8520c..85a6468af 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1129,6 +1129,8 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+     // A decode error can be caused by substituting zero for an inaccessible
+     // instruction byte, so the instruction fetch fault takes priority.
+     if (HitNonExecutableRange) {
++      // Where the first byte is that could not be read. An error leaves the decoder before it sets the size.
++      DecodeInst->InstSize = InstructionSize;
+       return DecodeInst->InstSize ? DecodedBlockStatus::PARTIAL_DECODE_INST : DecodedBlockStatus::NOEXEC_INST;
+     }
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 1ae6a1d67..cb10b286a 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -140,6 +140,7 @@ struct ThreadCPUArea {
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   bool InLockedRWXRead {};
++  FEX::Windows::InvalidationTracker::RetriedFault LastRetry {};
+   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {}
+ };
+@@ -362,6 +363,22 @@ void HandleImageUnmap(uint64_t Address, uint64_t Size) {
+ }
+ } // namespace
+ 
++class ScopedCallbackDisable {
++private:
++  bool Prev;
++
++public:
++  ScopedCallbackDisable() {
++    const auto CPUArea = GetCPUArea();
++    Prev = CPUArea.Area->InSyscallCallback;
++    CPUArea.Area->InSyscallCallback = true;
++  }
++
++  ~ScopedCallbackDisable() {
++    GetCPUArea().Area->InSyscallCallback = Prev;
++  }
++};
++
+ namespace Exception {
+ static std::optional<FEX::Windows::TSOHandlerConfig> HandlerConfig;
+ static uintptr_t KiUserExceptionDispatcher;
+@@ -622,9 +639,21 @@ static ARM64_NT_CONTEXT StoreStateToPackedECContext(FEXCore::Core::InternalThrea
+   return ECContext;
+ }
+ 
+-static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& GuestContext) {
++// Returns if there is nothing to raise: the thread goes on at its instruction
++static bool RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& GuestContext) {
+   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+ 
++  BOOL FirstChance = TRUE;
++  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
++  if (FEX::Windows::InvalidationTracker::IsExecuteFault(GuestRec)) {
++    // Unlinking a block flushes the instruction cache: its callback would invalidate that range as well, with the locks held here.
++    ScopedCallbackDisable NoCallbacks;
++    std::scoped_lock Lock(ThreadCreationMutex);
++    if (InvalidationTracker->HandleGuardedExecution(GuestRec, GetFrontendThreadData(Thread)->LastRetry)) {
++      return true;
++    }
++  }
++
+   // X64 Windows always clears TF, DF and AF when handling an exception, restoring after.
+   // Current ARM64EC windows can only restore NZCV+SS when returning from an exception and other flags are left untouched from the handler context.
+   // TODO: Can extend wine to support this by mapping the remaining EFlags into reserved cpsr members.
+@@ -632,8 +661,6 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
+   EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
+ 
+-  BOOL FirstChance = TRUE;
+-  EXCEPTION_RECORD GuestRec = FEX::Windows::HandleGuestException(Fault, Rec, GuestContext.Pc, GuestContext.X8, GuestContext.X0, FirstChance);
+   if (GuestRec.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext.Cpsr &= ~(1 << 21); // PSTATE.SS
+   } else if (GuestRec.ExceptionCode == EXCEPTION_BREAKPOINT) {
+@@ -642,6 +669,7 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const EXC
+   }
+ 
+   NtRaiseExceptionNative(&GuestRec, &GuestContext, FirstChance);
++  return false;
+ }
+ 
+ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, const EXCEPTION_RECORD& Rec, ARM64_NT_CONTEXT& HostContext) {
+@@ -655,7 +683,7 @@ static void RethrowGuestException(FEXCore::Core::InternalThreadState* Thread, co
+   RaiseException(Thread, Rec, GuestContext);
+ }
+ 
+-[[noreturn]]
++// Returns to the dispatcher only for a thread that goes on at its instruction
+ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
+   // Coming in to this function, the guest state is synchronized and the host thread is in a safe location.
+   auto Thread = Frame->Thread;
+@@ -667,8 +695,9 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+   auto Context = StoreStateToPackedECContext(Thread, static_cast<uint32_t>(FPCR), static_cast<uint32_t>(FPSR));
+   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Thread->CurrentFrame->SynchronousFaultData);
+ 
+-  RaiseException(Thread, Record, Context);
+-  ERROR_AND_DIE_FMT("This should always noreturn");
++  if (!RaiseException(Thread, Record, Context)) {
++    ERROR_AND_DIE_FMT("This should always noreturn");
++  }
+ }
+ 
+ class ECSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::Allocator::FEXAllocOperators {
+@@ -869,22 +898,6 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+   }
+ }
+ 
+-class ScopedCallbackDisable {
+-private:
+-  bool Prev;
+-
+-public:
+-  ScopedCallbackDisable() {
+-    const auto CPUArea = GetCPUArea();
+-    Prev = CPUArea.Area->InSyscallCallback;
+-    CPUArea.Area->InSyscallCallback = true;
+-  }
+-
+-  ~ScopedCallbackDisable() {
+-    GetCPUArea().Area->InSyscallCallback = Prev;
+-  }
+-};
+-
+ // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
+ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   auto Thread = CPUArea.ThreadState();
+@@ -1114,9 +1127,12 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After,
+ 
+   if (!After) {
+     ThreadCreationMutex.lock();
++    InvalidationTracker->HandleMemoryProtectionRequest(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+   } else {
+     if (!Status) {
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
++    } else {
++      InvalidationTracker->HandleMemoryProtectionFailure();
+     }
+     ThreadCreationMutex.unlock();
+   }
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index cf2bcc809..589879396 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: MIT
+ 
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+ #include <FEXCore/Utils/SignalScopeGuards.h>
+ #include <FEXCore/Core/Context.h>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Debug/InternalThreadState.h>
+ #include "InvalidationTracker.h"
++#include <ntstatus.h>
+ #include <windef.h>
+ #include <winternl.h>
+ 
+@@ -43,45 +45,162 @@ static bool ProtIsWritable(ULONG Prot) {
+   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+ }
+ 
++bool InvalidationTracker::SetProtectionLocked(FEXCore::IntervalList<uint64_t>::Interval Interval, ULONG Prot) {
++  ++ProtectionChanges;
++  const bool HasExec = ProtHasExec(Prot);
++  const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
++  const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
++
++  if (EffectiveExec && !(Prot & PAGE_GUARD)) {
++    GuardedIntervals.Remove(Interval);
++    XIntervals.Insert(Interval);
++    if (EffectiveRWX) {
++      LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", Interval.Offset, Interval.End);
++      RWXIntervals.Insert(Interval);
++    }
++    if (DEPDisabled && !HasExec) {
++      DEPPromotedIntervals.Insert(Interval);
++    }
++    return true;
++  }
++
++  if (EffectiveExec) {
++    GuardedIntervals.Insert(Interval);
++  } else {
++    GuardedIntervals.Remove(Interval);
++  }
++  if (XIntervals.Intersect(Interval)) {
++    XIntervals.Remove(Interval);
++    RWXIntervals.Remove(Interval);
++    if (DEPDisabled) {
++      DEPPromotedIntervals.Remove(Interval);
++    }
++    return true;
++  }
++  return false;
++}
++
+ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot) {
+   const auto AlignedBase = Address & FEXCore::Utils::FEX_PAGE_MASK;
+   const auto AlignedSize = (Address - AlignedBase + Size + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+ 
+   const bool NeedsInvalidate = [&]() {
+     std::unique_lock Lock(IntervalsLock);
++    RequestedPages.reset();
++    return SetProtectionLocked({AlignedBase, AlignedBase + AlignedSize}, Prot);
++  }();
+ 
+-    FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
++  if (NeedsInvalidate) {
++    // IntervalsLock cannot be held during invalidation
++    InvalidateIntervalInternal(AlignedBase, AlignedSize);
++  }
++}
+ 
+-    const bool HasExec = ProtHasExec(Prot);
+-    const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
+-    const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
++static bool ProtForbidsReading(ULONG Prot) {
++  return Prot & PAGE_GUARD || !ProtIsReadable(Prot);
++}
+ 
+-    if (EffectiveExec) {
+-      XIntervals.Insert(ProtInterval);
+-      if (EffectiveRWX) {
+-        LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
+-        RWXIntervals.Insert(ProtInterval);
+-      }
+-      if (DEPDisabled && !HasExec) {
+-        DEPPromotedIntervals.Insert(ProtInterval);
+-      }
+-      return true;
+-    } else if (XIntervals.Intersect(ProtInterval)) {
+-      XIntervals.Remove(ProtInterval);
+-      RWXIntervals.Remove(ProtInterval);
+-      if (DEPDisabled) {
+-        DEPPromotedIntervals.Remove(ProtInterval);
+-      }
+-      return true;
+-    }
++void InvalidationTracker::HandleMemoryProtectionRequest(uint64_t Address, uint64_t Size, ULONG Prot) {
++  // The system has not judged the request yet: the range may be anything.
++  if (!ProtForbidsReading(Prot) || !Size || Address + Size < Address) {
++    return;
++  }
+ 
+-    return false;
++  const FEXCore::IntervalList<uint64_t>::Interval Range {Address & FEXCore::Utils::FEX_PAGE_MASK,
++                                                         FEXCore::AlignUp(Address + Size, FEXCore::Utils::FEX_PAGE_SIZE)};
++  if (Range.End <= Range.Offset) {
++    return;
++  }
++
++  const bool NeedsInvalidate = [&]() {
++    std::unique_lock Lock(IntervalsLock);
++    const auto Take = [&Range](const FEXCore::IntervalList<uint64_t>& List) {
++      FEXCore::IntervalList<uint64_t> Taken;
++      for (const auto& It : List) {
++        if (It.Offset < Range.End && It.End > Range.Offset) {
++          Taken.Insert({std::max(It.Offset, Range.Offset), std::min(It.End, Range.End)});
++        }
++      }
++      return Taken;
++    };
++    RequestedPages.emplace(Range, Take(XIntervals), Take(GuardedIntervals), Take(RWXIntervals), Take(DEPPromotedIntervals));
++    return SetProtectionLocked(Range, Prot);
+   }();
+ 
+   if (NeedsInvalidate) {
+-    // IntervalsLock cannot be held during invalidation
+-    InvalidateIntervalInternal(AlignedBase, AlignedSize);
++    InvalidateIntervalInternal(Range.Offset, Range.End - Range.Offset);
++  }
++}
++
++void InvalidationTracker::HandleMemoryProtectionFailure() {
++  std::unique_lock Lock(IntervalsLock);
++  if (!RequestedPages) {
++    return;
++  }
++
++  // Not read back from the system: what is trapped for its writes would look as if the program had made it read-only.
++  const auto Range = RequestedPages->Range;
++  GuardedIntervals.Remove(Range);
++  XIntervals.Insert(RequestedPages->X);
++  GuardedIntervals.Insert(RequestedPages->Guarded);
++  RWXIntervals.Insert(RequestedPages->RWX);
++  DEPPromotedIntervals.Insert(RequestedPages->DEPPromoted);
++  RequestedPages.reset();
++  Lock.unlock();
++
++  // What was compiled in between took the pages for ones that cannot be executed
++  InvalidateIntervalInternal(Range.Offset, Range.End - Range.Offset);
++}
++
++bool InvalidationTracker::HandleGuardedExecution(EXCEPTION_RECORD& Record, RetriedFault& Last) {
++  const uint64_t RIP = reinterpret_cast<uint64_t>(Record.ExceptionAddress);
++  const uint64_t Address = Record.ExceptionInformation[1];
++  const uint64_t Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
++
++  // The decoder's word for an instruction that is too long, whatever the page is
++  constexpr uint64_t MaxInstSize = 15;
++  if (Address - RIP >= MaxInstSize) {
++    return false;
++  }
++
++  MEMORY_BASIC_INFORMATION Info;
++  std::shared_lock Lock(IntervalsLock);
++  // Asked for the address, as the decoder does: an image's code ends within a page.
++  if (XIntervals.Query(Address).Enclosed) {
++    // The fault is an old one. The decoder gets past this byte now, so the instruction can come here again only for a later one.
++    // Should that be wrong, the program gets an exception and not a thread that goes round for ever. Not at once: the thread may have run
++    // on and come back.
++    constexpr uint32_t MaxRetries = 64;
++    const bool Same = Last.RIP == RIP && Last.Address == Address && Last.Changes == ProtectionChanges;
++    Last = {RIP, Address, ProtectionChanges, Same ? Last.Count + 1 : 0};
++    Lock.unlock();
++    if (Last.Count >= MaxRetries) {
++      LogMan::Msg::EFmt("Execute fault at {:X} for {:X} comes again and again", RIP, Address);
++      return false;
++    }
++    InvalidateIntervalInternal(Page, FEXCore::Utils::FEX_PAGE_SIZE);
++    return true;
++  }
++  if (!GuardedIntervals.Query(Address).Enclosed || !VirtualQuery(reinterpret_cast<LPCVOID>(Page), &Info, sizeof(Info)) ||
++      !(ProtHasExec(Info.Protect) || (DEPDisabled && ProtIsReadable(Info.Protect)))) {
++    return false;
++  }
++  Lock.unlock();
++
++  // A data access of another thread may take the guard, and the exception with it, at any time
++  const ULONG Prot = Info.Protect & ~PAGE_GUARD;
++  ULONG OldProt = Info.Protect;
++  if (OldProt & PAGE_GUARD) {
++    void* TmpAddress = reinterpret_cast<void*>(Page);
++    SIZE_T TmpSize = FEXCore::Utils::FEX_PAGE_SIZE;
++    NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, Prot, &OldProt);
++  }
++  HandleMemoryProtectionNotification(Page, FEXCore::Utils::FEX_PAGE_SIZE, Prot);
++  if (!(OldProt & PAGE_GUARD)) {
++    return true;
+   }
++  Record.ExceptionCode = STATUS_GUARD_PAGE_VIOLATION;
++  return false;
+ }
+ 
+ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+@@ -107,13 +226,7 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+       if (Info.State == MEM_COMMIT && ProtIsReadable(Info.Protect) && !ProtHasExec(Info.Protect)) {
+         const auto AlignedBase = BaseAddress & FEXCore::Utils::FEX_PAGE_MASK;
+         const auto AlignedSize = (BaseAddress - AlignedBase + Info.RegionSize + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+-        FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+-
+-        XIntervals.Insert(ProtInterval);
+-        if (ProtIsWritable(Info.Protect)) {
+-          RWXIntervals.Insert(ProtInterval);
+-        }
+-        DEPPromotedIntervals.Insert(ProtInterval);
++        SetProtectionLocked({AlignedBase, AlignedBase + AlignedSize}, Info.Protect);
+       }
+ 
+       Address = BaseAddress + Info.RegionSize;
+@@ -188,6 +301,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    GuardedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+   }
+ 
+@@ -208,6 +322,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    GuardedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+   }
+ }
+@@ -250,6 +365,22 @@ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t S
+ 
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   std::shared_lock Lock(IntervalsLock);
++  if (GuardedIntervals.Query(Address).Enclosed) {
++    // Any access takes a page's guard away, and nothing tells of it. No code of the page is compiled yet that would have to go.
++    Lock.unlock();
++    {
++      std::unique_lock ChangeLock(IntervalsLock);
++      // From a request to its end the system may still show the page as it was before
++      const bool Requested = RequestedPages && Address >= RequestedPages->Range.Offset && Address < RequestedPages->Range.End;
++      MEMORY_BASIC_INFORMATION Info;
++      if (!Requested && GuardedIntervals.Query(Address).Enclosed && VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Info, sizeof(Info)) &&
++          Info.State == MEM_COMMIT && !(Info.Protect & PAGE_GUARD)) {
++        const uint64_t Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
++        SetProtectionLocked({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE}, Info.Protect);
++      }
++    }
++    Lock.lock();
++  }
+   const auto XResult = XIntervals.Query(Address);
+   if (!XResult.Enclosed) {
+     return {};
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index d2a80bcaa..e9cee6619 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -4,6 +4,7 @@
+ #include <FEXCore/Utils/IntervalList.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <mutex>
++#include <optional>
+ #include <shared_mutex>
+ #include <unordered_map>
+ #include <string_view>
+@@ -23,7 +24,26 @@ namespace FEX::Windows {
+ class InvalidationTracker {
+ public:
+   InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads);
++  // A range whose protection has changed
+   void HandleMemoryProtectionNotification(uint64_t Address, uint64_t Size, ULONG Prot);
++  // Before a change, with no other one until its end: where the pages cannot be read afterwards, no thread may still be decoding them.
++  void HandleMemoryProtectionRequest(uint64_t Address, uint64_t Size, ULONG Prot);
++  // The change that was requested last has failed
++  void HandleMemoryProtectionFailure();
++  // For an execute fault that is about to be raised: if it met a guarded page, the guard is taken away and the record says so.
++  // Returns if there is nothing to raise: the page can be executed by now, for what another thread did.
++  static bool IsExecuteFault(const EXCEPTION_RECORD& Record) {
++    return Record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && Record.NumberParameters >= 2 &&
++           Record.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT;
++  }
++  // A thread's last execute fault with nothing to raise, and how often it came again with no protection changed in between
++  struct RetriedFault {
++    uint64_t RIP {};
++    uint64_t Address {};
++    uint64_t Changes {};
++    uint32_t Count {};
++  };
++  bool HandleGuardedExecution(EXCEPTION_RECORD& Record, RetriedFault& Last);
+   void HandleProcessExecuteFlagsChange(ULONG Flags);
+   void HandleImageMap(std::string_view Name, uint64_t Address);
+   struct InvalidateContainingSectionResult {
+@@ -42,6 +62,8 @@ public:
+   FEXCore::HLE::ExecutableRangeInfo QueryExecutableRange(uint64_t Address);
+ 
+ private:
++  // Returns if the range's code has to be invalidated. NOTE: Must be called with IntervalsLock held for writing.
++  bool SetProtectionLocked(FEXCore::IntervalList<uint64_t>::Interval Interval, ULONG Prot);
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+   void InvalidateIntervalInternal(uint64_t Address, uint64_t Size);
+@@ -59,6 +81,9 @@ private:
+   ULONG GetUntrapProt(uint64_t Address) const;
+ 
+   FEXCore::IntervalList<uint64_t> XIntervals;
++  // What would be in XIntervals but for a guard. The decoder and what looks ahead of it read any page of XIntervals, many that the program
++  // never reaches: a read would take the guard away and raise its exception in the middle of a compile.
++  FEXCore::IntervalList<uint64_t> GuardedIntervals;
+   FEXCore::IntervalList<uint64_t> RWXIntervals;
+   std::shared_mutex IntervalsLock;
+   FEXCore::Context::Context& CTX;
+@@ -67,6 +92,14 @@ private:
+   bool DEPDisabled {false};                             // Protected by IntervalsLock
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+ 
++  // What a request has taken out of the lists, until the change is made or refused. Protected by IntervalsLock
++  struct RequestedPagesInfo {
++    FEXCore::IntervalList<uint64_t>::Interval Range;
++    FEXCore::IntervalList<uint64_t> X, Guarded, RWX, DEPPromoted;
++  };
++  std::optional<RequestedPagesInfo> RequestedPages;
++  uint64_t ProtectionChanges {0}; // Protected by IntervalsLock
++
+   bool MonoBackpatcherDetectionPending {false};
+   uint64_t MonoBase {0};
+   uint64_t MonoEnd {0};
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index e069b82ea..4b791a6d4 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -118,6 +118,7 @@ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   EXCEPTION_RECORD TmpRecord {};
+   bool InLockedRWXRead {};
++  FEX::Windows::InvalidationTracker::RetriedFault LastRetry {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
+ 
+   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+@@ -481,13 +482,20 @@ bool HandleSuspendInterrupt(CONTEXT* Context) {
+ } // namespace Context
+ 
+ namespace Exception {
+-static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
++// Returns if there is nothing to raise: the thread goes on at its instruction
++static bool RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEXCEPTION_RECORD Rec, WOW64_CONTEXT* GuestContext,
+                            FEXCore::Core::CpuStateFrame::SynchronousFaultDataStruct& Fault) {
+   auto FrontendData = GetFrontendThreadData(Thread);
+   BOOL FirstChance = TRUE;
+ 
+   // Needs to be stored in not a stack-variable otherwise WINE can overwrite it on NtRaiseException.
+   FrontendData->TmpRecord = FEX::Windows::HandleGuestException(Fault, *Rec, GuestContext->Eip, GuestContext->Eax, GuestContext->Ecx, FirstChance);
++  if (FEX::Windows::InvalidationTracker::IsExecuteFault(FrontendData->TmpRecord)) {
++    std::scoped_lock Lock(ThreadCreationMutex);
++    if (InvalidationTracker->HandleGuardedExecution(FrontendData->TmpRecord, FrontendData->LastRetry)) {
++      return true;
++    }
++  }
+   if (Rec->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+     GuestContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
+   }
+@@ -495,9 +503,10 @@ static void RaiseException(FEXCore::Core::InternalThreadState* Thread, const PEX
+ 
+   Context::UnlockJITContext();
+   NtRaiseException(&FrontendData->TmpRecord, GetTLS().EntryContext(), FirstChance);
++  return false;
+ }
+ 
+-[[noreturn]]
++// Returns to the dispatcher only for a thread that goes on at its instruction
+ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore::Core::CpuStateFrame* Frame) {
+   auto Thread = Frame->Thread;
+   WOW64_CONTEXT* WowContext = GetWow64Context();
+@@ -510,9 +519,9 @@ static void SynchronousExceptionHandler(FEXCore::Context::Context* CTX, FEXCore:
+   EXCEPTION_RECORD Record = FEX::Windows::ReconstructExceptionRecordFromSynchronousFault(Frame->SynchronousFaultData);
+ 
+   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
+-  RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData);
+-
+-  ERROR_AND_DIE_FMT("This should always noreturn");
++  if (!RaiseException(Thread, &Record, WowContext, Frame->SynchronousFaultData)) {
++    ERROR_AND_DIE_FMT("This should always noreturn");
++  }
+ }
+ } // namespace Exception
+ 
+@@ -1039,9 +1048,12 @@ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL Af
+   if (!After) {
+     Context::LockJITContext(Context::NeedStateSave::False);
+     ThreadCreationMutex.lock();
++    InvalidationTracker->HandleMemoryProtectionRequest(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
+   } else {
+     if (!Status) {
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
++    } else {
++      InvalidationTracker->HandleMemoryProtectionFailure();
+     }
+     ThreadCreationMutex.unlock();
+     Context::UnlockJITContext();
