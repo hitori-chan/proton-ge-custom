@@ -1,0 +1,87 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] winewayland: the pointer's place after mouse look, in a display mode of the game's own
+
+WAYLAND_ClipCursor tells the compositor where to put the pointer when a lock ends. It took the position from
+NtUserGetCursorPos, which gives it in the emulated display mode, and measured it against the window's rectangle, which is in the
+panel's pixels. In a 2560x1600 mode shown on 3024x1890 the pointer came back at 2560/3024 of its place, up to 15 % nearer the
+top left. The thread's DPI context does not help: map_monitor_rect applies the mode's ratio in all of them.
+
+NtUserGetRawCursorPos reads the server's own position, in the coordinates SetCursorPos and ClipCursor already hand to the driver.
+Its code is the last of NtUserCallOneParam's, so the others keep their values.
+---
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -770,6 +770,14 @@ static BOOL get_shared_cursor_pos( POINT *pt, DWORD *last_change )
+     return !status;
+ }
+ 
++/* the position in MDT_RAW_DPI coordinates, as SetCursorPos and ClipCursor hand theirs to the driver */
++BOOL get_raw_cursor_pos( POINT *pt )
++{
++    DWORD last_change;
++
++    return get_shared_cursor_pos( pt, &last_change );
++}
++
+ /***********************************************************************
+  *	     NtUserGetCursorPos (win32u.@)
+  */
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -8286,6 +8286,9 @@ ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )
+     case NtUserCallOneParam_UnregisterTouchWindow:
+         return unregister_touch_window( (HWND)arg );
+ 
++    case NtUserCallOneParam_GetRawCursorPos:
++        return get_raw_cursor_pos( (POINT *)arg );
++
+     /* temporary exports */
+     case NtUserGetDeskPattern:
+         return get_entry( &entry_DESKPATTERN, 256, (WCHAR *)arg );
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -102,6 +102,7 @@ extern HWND get_focus(void);
+ extern DWORD get_input_state(void);
+ extern DWORD get_last_input_time(void);
+ extern BOOL get_async_keyboard_state( BYTE state[256] );
++extern BOOL get_raw_cursor_pos( POINT *pt );
+ extern BOOL set_capture_window( HWND hwnd, UINT gui_flags, HWND *prev_ret );
+ extern BOOL set_foreground_window( HWND hwnd, BOOL mouse, BOOL force );
+ extern BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new_active_thread_id );
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -1494,7 +1494,9 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+ 
+     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
+ 
+-    NtUserGetCursorPos(&cursor_pos);
++    /* window.rect is in raw coordinates: NtUserGetCursorPos would give the
++     * position in the emulated display mode, whatever the thread's DPI context. */
++    if (!NtUserGetRawCursorPos(&cursor_pos)) return FALSE;
+     hwnd = NtUserGetForegroundWindow();
+ 
+     /* the cursor pos may have changed between SetCursorPos and ClipCursor calls */
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1151,6 +1151,8 @@ enum
+     NtUserCallOneParam_UnregisterTouchWindow,
+     /* temporary exports */
+     NtUserGetDeskPattern,
++    /* last, so that the codes above keep their values */
++    NtUserCallOneParam_GetRawCursorPos,
+ };
+ 
+ static inline HICON NtUserCreateCursorIcon( BOOL is_icon )
+@@ -1185,6 +1187,12 @@ static inline UINT_PTR NtUserGetMenuItemCount( HMENU menu )
+     return NtUserCallOneParam( HandleToUlong(menu), NtUserCallOneParam_GetMenuItemCount );
+ }
+ 
++/* the cursor position in MDT_RAW_DPI coordinates, for the drivers */
++static inline BOOL NtUserGetRawCursorPos( POINT *pos )
++{
++    return NtUserCallOneParam( (UINT_PTR)pos, NtUserCallOneParam_GetRawCursorPos );
++}
++
+ static inline RECT NtUserGetPrimaryMonitorRect(void)
+ {
+     RECT primary;
