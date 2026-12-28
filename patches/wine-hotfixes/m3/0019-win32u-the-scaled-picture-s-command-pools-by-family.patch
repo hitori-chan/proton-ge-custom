@@ -1,0 +1,39 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] win32u: the scaled picture's command pools by queue family
+
+The fullscreen hack keeps a command pool for each queue family that it draws from, in an array with an entry for each of the
+device's queues. A device with one queue of family 0 and one of family 2, presenting from the second, wrote past its end, and
+that pool was never destroyed.
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -573,7 +573,8 @@
+     UINT fshack_dpi;
+     BOOL fshack_unsupported;        /* the compositor scales this swapchain */
+     VkExtent2D host_extents;
+-    VkCommandPool *cmd_pools; /* VkCommandPool[device->queue_count] */
++    uint32_t cmd_pool_count;
++    VkCommandPool *cmd_pools; /* VkCommandPool[cmd_pool_count], by queue family */
+     VkDeviceMemory user_image_memory, fsr_image_memory;
+     uint32_t n_images;
+     struct fs_hack_image *fs_hack_images; /* struct fs_hack_image[n_images] */
+@@ -4285,7 +4286,9 @@
+     }
+ 
+     real_images = malloc( count * sizeof(VkImage) );
+-    swapchain->cmd_pools = calloc( device->queue_count, sizeof(VkCommandPool) );
++    for (i = 0; i < device->queue_count; ++i)
++        swapchain->cmd_pool_count = max( swapchain->cmd_pool_count, device->queues[i].info.queueFamilyIndex + 1 );
++    swapchain->cmd_pools = calloc( swapchain->cmd_pool_count, sizeof(VkCommandPool) );
+     swapchain->fs_hack_images = calloc( count, sizeof(struct fs_hack_image) );
+     if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images) goto fail;
+ 
+@@ -6441,7 +6444,7 @@
+         {
+             destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
+         }
+-        for (uint32_t i = 0; i < device->queue_count; ++i)
++        for (uint32_t i = 0; i < swapchain->cmd_pool_count; ++i)
+         {
+             if (!swapchain->cmd_pools[i]) continue;
+             device->p_vkDestroyCommandPool( device->host.device, swapchain->cmd_pools[i], NULL );
