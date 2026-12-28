@@ -32,27 +32,29 @@
      NTSTATUS ret;
  
      TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
-@@ -907,7 +923,18 @@
+@@ -907,7 +923,20 @@
  
      spin_unlock( &queue->lock );
  
 -    ret = NtWaitForAlertByThreadId( NULL, timeout );
-+    /* A waker dequeues its waiter before it alerts it, so an alert to a waiter still queued is not its own. */
++    if (timeout && timeout->QuadPart < 0)
++    {
++        NtQuerySystemTime( &end );
++        end.QuadPart -= timeout->QuadPart;
++    }
++
++    /* A waker dequeues its waiter before it alerts it, so an alert to a waiter still queued is not its own: wait on, for
++     * what is left of the time. */
 +    while ((ret = NtWaitForAlertByThreadId( NULL, timeout )) == STATUS_ALERTED)
 +    {
 +        alerted = TRUE;
 +        if (!ReadPointerAcquire( (void * volatile *)&entry.addr )) break;
-+        if (timeout && timeout->QuadPart < 0)
-+        {
-+            NtQuerySystemTime( &end );
-+            end.QuadPart -= timeout->QuadPart;
-+            timeout = &end;
-+        }
++        if (timeout && timeout->QuadPart < 0) timeout = &end;
 +    }
  
      /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
      if (ReadPointerAcquire( (void * volatile *)&entry.addr ))
-@@ -919,8 +946,19 @@
+@@ -919,8 +948,19 @@
      }
  
      /* A waker took us off the queue and alerts us after releasing the lock. If our wait timed out first, take
