@@ -30,7 +30,7 @@ index 99fc3e2..5ea35e0 100644
  }
  
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
-index f5afaab..ea58fa0 100644
+index f5afaab..722f169 100644
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
 @@ -1611,6 +1611,9 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
@@ -54,7 +54,7 @@ index f5afaab..ea58fa0 100644
      if (wm->ai_limit_compute_thunk)
      {
 diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
-index 2799544..483d90f 100644
+index 2799544..558f273 100644
 --- a/dlls/ntdll/ntdll_misc.h
 +++ b/dlls/ntdll/ntdll_misc.h
 @@ -185,6 +185,8 @@ extern NTSTATUS arm64ec_thread_init(void);
@@ -70,7 +70,7 @@ diff --git a/dlls/ntdll/process.c b/dlls/ntdll/process.c
 index 3747096..764fa6a 100644
 --- a/dlls/ntdll/process.c
 +++ b/dlls/ntdll/process.c
-@@ -441,7 +441,7 @@
+@@ -441,7 +441,7 @@ BOOLEAN WINAPI RtlWow64PushCrossProcessWorkOntoWorkList( CROSS_PROCESS_WORK_HDR
      do
      {
          prev.hdr = list->hdr;
@@ -80,10 +80,10 @@ index 3747096..764fa6a 100644
          new.counter = prev.counter + 1;
      } while (InterlockedCompareExchange64( &list->hdr, new.hdr, prev.hdr ) != prev.hdr);
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index 9e9a211..8e8ccfd 100644
+index 9e9a211..95d787f 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
-@@ -169,6 +169,8 @@
+@@ -169,6 +169,8 @@ static BOOL send_cross_process_notification( HANDLE process, UINT id, const void
          }
          RtlWow64PushCrossProcessWorkOntoWorkList( &list->work_list, entry, &unused );
      }
@@ -92,10 +92,11 @@ index 9e9a211..8e8ccfd 100644
      NtUnmapViewOfSection( GetCurrentProcess(), list );
      NtClose( section );
      return TRUE;
-@@ -295,6 +297,379 @@
+@@ -294,6 +296,380 @@ static void update_hybrid_pointer( void *module, const IMAGE_SECTION_HEADER *sec
+         *(void **)get_rva( module, rva ) = ptr;
  }
  
- /*******************************************************************
++/*******************************************************************
 + *         Direct imports
 + *
 + * ARM64EC code calls an imported function through its module's auxiliary IAT. The linker points the entries at
@@ -446,8 +447,9 @@ index 9e9a211..8e8ccfd 100644
 +}
 +
 +/* A view is about to be unmapped. The loader has forgotten the module that it unloads; one that is unmapped by hand is
-+ * forgotten here, once its own entries and those that lead to it are back. */
-+static void unbind_view( const void *addr )
++ * forgotten here, once its own entries and those that lead to it are back. FALSE if a thread may still be reading it:
++ * the view then has to stay, as the loader leaves it. */
++static BOOL unbind_view( const void *addr )
 +{
 +    ULONG i;
 +
@@ -463,16 +465,15 @@ index 9e9a211..8e8ccfd 100644
 +        release_imports( imports );
 +        if (module == RETIRED_MODULE || (char *)addr < module || (char *)addr >= module + size) continue;
 +        check_imports_in_range( module, size );
-+        arm64ec_unbind_imports( module );
-+        break;
++        return arm64ec_unbind_imports( module );
 +    }
++    return TRUE;
 +}
 +
-+/*******************************************************************
+ /*******************************************************************
   *         arm64ec_update_hybrid_metadata
   */
- void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
-@@ -617,7 +992,7 @@
+@@ -617,7 +993,7 @@ DEFINE_SYSCALL(NtWorkerFactoryWorkerReady, (HANDLE handle))
  DEFINE_SYSCALL(NtWriteFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
  DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
  DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
@@ -481,7 +482,7 @@ index 9e9a211..8e8ccfd 100644
  DEFINE_SYSCALL(NtYieldExecution, (void))
  
  NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
-@@ -803,13 +1178,18 @@
+@@ -803,13 +1179,18 @@ NTSTATUS SYSCALL_API NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SI
      NTSTATUS status;
  
      if (!enter_syscall_callback())
@@ -501,7 +502,7 @@ index 9e9a211..8e8ccfd 100644
  
      if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                        *addr_ptr, *size_ptr, 2, new_prot, status );
-@@ -944,11 +1324,21 @@
+@@ -944,11 +1325,21 @@ NTSTATUS SYSCALL_API NtTerminateThread( HANDLE handle, LONG exit_code )
      return syscall_NtTerminateThread( handle, exit_code );
  }
  
@@ -519,19 +520,19 @@ index 9e9a211..8e8ccfd 100644
      BOOL is_current = RtlIsCurrentProcess( process );
      NTSTATUS status;
  
-+    if (is_current) unbind_view( addr );
++    if (is_current && !unbind_view( addr )) return STATUS_SUCCESS;
      if (is_current && pNotifyUnmapViewOfSection && enter_syscall_callback())
      {
          pNotifyUnmapViewOfSection( addr, FALSE, 0 );
-@@ -965,6 +1355,7 @@
+@@ -965,6 +1356,7 @@ NTSTATUS SYSCALL_API NtUnmapViewOfSectionEx( HANDLE process, void *addr, ULONG f
      BOOL is_current = RtlIsCurrentProcess( process );
      NTSTATUS status;
  
-+    if (is_current) unbind_view( addr );
++    if (is_current && !unbind_view( addr )) return STATUS_SUCCESS;
      if (is_current && pNotifyUnmapViewOfSection && enter_syscall_callback())
      {
          pNotifyUnmapViewOfSection( addr, FALSE, 0 );
-@@ -1047,14 +1438,9 @@
+@@ -1047,14 +1439,9 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
  
      if (flush)
      {
@@ -548,7 +549,7 @@ index 9e9a211..8e8ccfd 100644
      }
  
      while (entry)
-@@ -1075,11 +1461,13 @@
+@@ -1075,11 +1462,13 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
              break;
          case CrossProcessPreVirtualProtect:
          case CrossProcessPostVirtualProtect:
