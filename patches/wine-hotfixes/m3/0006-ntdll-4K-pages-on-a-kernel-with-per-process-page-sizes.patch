@@ -10,26 +10,37 @@
  #include <unistd.h>
  #include <malloc.h>
  #include <dlfcn.h>
-@@ -2693,13 +2696,32 @@
+@@ -2795,13 +2798,43 @@
  #endif
  
  
 +/* A kernel with per-process page sizes (arm64's CONFIG_ARM64_PER_PROCESS_PAGE_SIZE) gives a process 4K pages, the
 + * granularity Windows code expects, when its personality has ADDR_PAGE_SIZE_4KB at exec. Ask for them before the
-+ * loader's exec; the processes Wine starts inherit the flag. On a kernel without the feature the flag does nothing,
++ * loader's exec; the Windows processes that Wine starts inherit the flag. On a kernel without the feature the flag does nothing,
 + * and the next start sees it set. WINE_P3S=0 turns this off. */
++#define P3S_ADDR_PAGE_SIZE_4KB 0x40000000
++
 +static BOOL p3s_ask_4k_pages(void)
 +{
 +#if defined(__linux__) && defined(__aarch64__)
-+    static const unsigned int ADDR_PAGE_SIZE_4KB = 0x40000000;
 +    const char *opt = getenv( "WINE_P3S" );
 +    int pers;
 +
 +    if (sysconf( _SC_PAGESIZE ) == 4096 || (opt && !strcmp( opt, "0" ))) return FALSE;
-+    if ((pers = personality( 0xffffffff )) == -1 || (pers & ADDR_PAGE_SIZE_4KB)) return FALSE;
-+    return personality( pers | ADDR_PAGE_SIZE_4KB ) != -1;
++    if ((pers = personality( 0xffffffff )) == -1 || (pers & P3S_ADDR_PAGE_SIZE_4KB)) return FALSE;
++    return personality( pers | P3S_ADDR_PAGE_SIZE_4KB ) != -1;
 +#else
 +    return FALSE;
++#endif
++}
++
++/* A program that is not Wine's gets the kernel's own page size again. For a child, just before its exec. */
++void p3s_forget_4k_pages(void)
++{
++#if defined(__linux__) && defined(__aarch64__)
++    int pers = personality( 0xffffffff );
++
++    if (pers != -1 && (pers & P3S_ADDR_PAGE_SIZE_4KB)) personality( pers & ~P3S_ADDR_PAGE_SIZE_4KB );
 +#endif
 +}
 +
@@ -45,3 +56,31 @@
  
      if (extra_arg)
      {
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -487,6 +487,7 @@
+         /* in child */
+         close( fd[0] );
+         signal( SIGPIPE, SIG_DFL );
++        p3s_forget_4k_pages();
+         if (!wait)
+         {
+             if (!(pid = fork())) execvp( argv[0], argv ); /* in grandchild */
+@@ -614,6 +615,7 @@
+                 fchdir( unixdir );
+                 close( unixdir );
+             }
++            p3s_forget_4k_pages();
+             execv( unix_name, argv );
+         }
+ 
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -230,6 +230,7 @@
+ 
+ extern void init_environment(void);
+ extern void init_startup_info(void);
++extern void p3s_forget_4k_pages(void);
+ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_flags,
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
