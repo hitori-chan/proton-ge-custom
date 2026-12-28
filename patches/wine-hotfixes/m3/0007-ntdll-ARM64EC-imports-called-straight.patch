@@ -48,7 +48,7 @@ index f5afaab..ea58fa0 100644
      free_tls_slot( &wm->ldr );
      RtlReleaseActivationContext( wm->ldr.ActivationContext );
 +#ifdef __arm64ec__
-+    arm64ec_unbind_imports( wm->ldr.DllBase );
++    if (arm64ec_unbind_imports( wm->ldr.DllBase ))
 +#endif
      NtUnmapViewOfSection( NtCurrentProcess(), wm->ldr.DllBase );
      if (wm->ai_limit_compute_thunk)
@@ -62,7 +62,7 @@ index 2799544..483d90f 100644
  extern void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
                                              const IMAGE_ARM64EC_METADATA *metadata );
 +extern void arm64ec_bind_imports( void *module );
-+extern void arm64ec_unbind_imports( void *module );
++extern BOOL arm64ec_unbind_imports( void *module );
  extern void invoke_arm64ec_syscall(void);
  
  extern void *__os_arm64x_check_call;
@@ -80,7 +80,7 @@ index 3747096..764fa6a 100644
          new.counter = prev.counter + 1;
      } while (InterlockedCompareExchange64( &list->hdr, new.hdr, prev.hdr ) != prev.hdr);
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index 9e9a211..7569861 100644
+index 9e9a211..8e8ccfd 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
 @@ -169,6 +169,8 @@
@@ -92,7 +92,7 @@ index 9e9a211..7569861 100644
      NtUnmapViewOfSection( GetCurrentProcess(), list );
      NtClose( section );
      return TRUE;
-@@ -295,6 +297,341 @@
+@@ -295,6 +297,379 @@
  }
  
  /*******************************************************************
@@ -109,16 +109,20 @@ index 9e9a211..7569861 100644
 + * an entry is direct only while neither can have changed: both are read-only when it is set, and the entry goes back to
 + * the linker's thunk before a call that makes either writable (or writes it) returns.
 + *
-+ * Modules are added and removed under the loader lock. Entries are taken back without a lock, since the caller may
-+ * have suspended every other thread. An unload waits for the threads that are taking entries back, for a second at most:
-+ * one of them may have been suspended or ended there.
++ * Modules are added under the loader lock. Entries are taken back without a lock, since the caller may have suspended
++ * every other thread. A thread that reads a slot's tables counts itself in it, then looks whether the module is still
++ * there; a module is forgotten in the other order, and its slot is free again once nobody is counted. A thread is not
++ * suspended while it is counted, but it can be ended there: after a second the slot is left alone for good, and the
++ * loader leaves the module's view where it is.
 + *
-+ * Another process that makes a page writable tells of it through the cross-process work list. The entries go back once
-+ * this process handles the list, as its translated code does; a message that found no room there comes as a flush.
++ * Another process that makes a page writable, or writes to it, tells of it through the cross-process work list. The
++ * entries go back once this process handles the list, as its translated code does; a message that found no room there
++ * comes as a flush.
 + */
 +struct direct_imports
 +{
-+    void          *module;  /* NULL if the slot is free */
++    void          *module;  /* NULL if the slot is free, RETIRED_MODULE while or after it is forgotten */
++    LONG           users;   /* threads that read the tables */
 +    SIZE_T         size;    /* of the module's image */
 +    void         **iat;     /* the regular IAT */
 +    void         **aux;     /* the auxiliary IAT */
@@ -126,9 +130,10 @@ index 9e9a211..7569861 100644
 +    ULONG          count;
 +};
 +
++#define RETIRED_MODULE ((void *)~(ULONG_PTR)0)
++
 +static struct direct_imports direct_imports[512];
 +static void *direct_start = (void *)~(ULONG_PTR)0, *direct_end;  /* covers all their IATs and export thunks */
-+static LONG direct_users;  /* threads that are taking entries back */
 +
 +static const BYTE export_thunk[] =
 +{
@@ -367,21 +372,46 @@ index 9e9a211..7569861 100644
 +/*******************************************************************
 + *         arm64ec_unbind_imports
 + *
-+ * Forget a module that is about to be unmapped.
++ * Forget a module that is about to be unmapped. FALSE if a thread may still read its tables: the view has to stay.
 + */
-+void arm64ec_unbind_imports( void *module )
++BOOL arm64ec_unbind_imports( void *module )
 +{
 +    LARGE_INTEGER timeout = { .QuadPart = -10000 };
 +    ULONG i, wait;
 +
 +    for (i = 0; i < ARRAY_SIZE(direct_imports); i++)
 +    {
-+        if (direct_imports[i].module != module) continue;
-+        InterlockedExchangePointer( &direct_imports[i].module, NULL );
-+        for (wait = 0; wait < 1000 && InterlockedCompareExchange( &direct_users, 0, 0 ); wait++)
++        struct direct_imports *imports = &direct_imports[i];
++
++        if (InterlockedCompareExchangePointer( &imports->module, RETIRED_MODULE, module ) != module) continue;
++        MemoryBarrier();
++        for (wait = 0; InterlockedCompareExchange( &imports->users, 0, 0 ); wait++)
++        {
++            if (wait == 1000) return FALSE;
 +            NtDelayExecution( FALSE, &timeout );
++        }
++        InterlockedExchangePointer( &imports->module, NULL );
 +        break;
 +    }
++    return TRUE;
++}
++
++/* keep the tables of a slot's module, if it has one, until release_imports() */
++static BOOL grab_imports( struct direct_imports *imports )
++{
++    void *module = ReadPointerAcquire( &imports->module );
++
++    if (!module || module == RETIRED_MODULE) return FALSE;
++    InterlockedIncrement( &imports->users );
++    MemoryBarrier();
++    if (ReadPointerAcquire( &imports->module ) == module) return TRUE;
++    InterlockedDecrement( &imports->users );
++    return FALSE;
++}
++
++static void release_imports( struct direct_imports *imports )
++{
++    InterlockedDecrement( &imports->users );
 +}
 +
 +/* let the call checker see the imports whose IAT entry or export thunk may change in a range */
@@ -389,18 +419,19 @@ index 9e9a211..7569861 100644
 +{
 +    ULONG_PTR start = (ULONG_PTR)addr & ~(page_size - 1);
 +    ULONG_PTR end = ((ULONG_PTR)addr + size + page_size - 1) & ~(page_size - 1);
++    BOOL in_callback;
 +    ULONG i, j;
 +
 +    MemoryBarrier();
 +    if (start >= (ULONG_PTR)ReadPointerAcquire( &direct_end ) ||
 +        end <= (ULONG_PTR)ReadPointerAcquire( &direct_start )) return;
 +
-+    InterlockedIncrement( &direct_users );
++    in_callback = !enter_syscall_callback();  /* a suspension waits until this is done */
 +    for (i = 0; i < ARRAY_SIZE(direct_imports); i++)
 +    {
 +        struct direct_imports *imports = &direct_imports[i];
 +
-+        if (!ReadPointerAcquire( &imports->module )) continue;
++        if (!grab_imports( imports )) continue;
 +        for (j = 0; j < imports->count; j++)
 +        {
 +            ULONG_PTR entry = (ULONG_PTR)&imports->iat[j], func = (ULONG_PTR)imports->iat[j];
@@ -409,8 +440,9 @@ index 9e9a211..7569861 100644
 +            if ((entry >= start && entry < end) || (func < end && func + EXPORT_THUNK_SIZE > start))
 +                WritePointerRelease( &imports->aux[j], imports->thunks[j] );
 +        }
++        release_imports( imports );
 +    }
-+    InterlockedDecrement( &direct_users );
++    if (!in_callback) leave_syscall_callback();
 +}
 +
 +/* A view is about to be unmapped. The loader has forgotten the module that it unloads; one that is unmapped by hand is
@@ -421,10 +453,16 @@ index 9e9a211..7569861 100644
 +
 +    for (i = 0; i < ARRAY_SIZE(direct_imports); i++)
 +    {
-+        char *module = ReadPointerAcquire( &direct_imports[i].module );
++        struct direct_imports *imports = &direct_imports[i];
++        char *module;
++        SIZE_T size;
 +
-+        if (!module || (char *)addr < module || (char *)addr >= module + direct_imports[i].size) continue;
-+        check_imports_in_range( module, direct_imports[i].size );
++        if (!grab_imports( imports )) continue;
++        module = imports->module;
++        size = imports->size;
++        release_imports( imports );
++        if (module == RETIRED_MODULE || (char *)addr < module || (char *)addr >= module + size) continue;
++        check_imports_in_range( module, size );
 +        arm64ec_unbind_imports( module );
 +        break;
 +    }
@@ -434,7 +472,7 @@ index 9e9a211..7569861 100644
   *         arm64ec_update_hybrid_metadata
   */
  void arm64ec_update_hybrid_metadata( void *module, IMAGE_NT_HEADERS *nt,
-@@ -617,7 +954,7 @@
+@@ -617,7 +992,7 @@
  DEFINE_SYSCALL(NtWriteFile, (HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, const void *buffer, ULONG length, LARGE_INTEGER *offset, ULONG *key))
  DEFINE_SYSCALL(NtWriteFileGather, (HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user, IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments, ULONG length, LARGE_INTEGER *offset, ULONG *key))
  DEFINE_SYSCALL(NtWriteRequestData, (HANDLE handle, LPC_MESSAGE *request, ULONG id, void *buffer, ULONG len, ULONG *retlen))
@@ -443,7 +481,7 @@ index 9e9a211..7569861 100644
  DEFINE_SYSCALL(NtYieldExecution, (void))
  
  NTSTATUS SYSCALL_API NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR zero_bits,
-@@ -803,13 +1140,18 @@
+@@ -803,13 +1178,18 @@
      NTSTATUS status;
  
      if (!enter_syscall_callback())
@@ -463,7 +501,7 @@ index 9e9a211..7569861 100644
  
      if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                        *addr_ptr, *size_ptr, 2, new_prot, status );
-@@ -944,11 +1286,21 @@
+@@ -944,11 +1324,21 @@
      return syscall_NtTerminateThread( handle, exit_code );
  }
  
@@ -485,7 +523,7 @@ index 9e9a211..7569861 100644
      if (is_current && pNotifyUnmapViewOfSection && enter_syscall_callback())
      {
          pNotifyUnmapViewOfSection( addr, FALSE, 0 );
-@@ -965,6 +1317,7 @@
+@@ -965,6 +1355,7 @@
      BOOL is_current = RtlIsCurrentProcess( process );
      NTSTATUS status;
  
@@ -493,7 +531,7 @@ index 9e9a211..7569861 100644
      if (is_current && pNotifyUnmapViewOfSection && enter_syscall_callback())
      {
          pNotifyUnmapViewOfSection( addr, FALSE, 0 );
-@@ -1047,14 +1400,9 @@
+@@ -1047,14 +1438,9 @@
  
      if (flush)
      {
@@ -510,7 +548,7 @@ index 9e9a211..7569861 100644
      }
  
      while (entry)
-@@ -1075,6 +1423,7 @@
+@@ -1075,11 +1461,13 @@
              break;
          case CrossProcessPreVirtualProtect:
          case CrossProcessPostVirtualProtect:
@@ -518,6 +556,12 @@ index 9e9a211..7569861 100644
              if (!pNotifyMemoryProtect) break;
              pNotifyMemoryProtect( (void *)entry->addr, entry->size, entry->args[0],
                                    entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+             break;
+         case CrossProcessFlushCache:
++            check_imports_in_range( (void *)entry->addr, entry->size );
+             if (!pBTCpu64FlushInstructionCache) break;
+             pBTCpu64FlushInstructionCache( (void *)entry->addr, entry->size );
+             break;
 diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
 index 1d2b2a6..003f4be 100644
 --- a/dlls/wow64/syscall.c
