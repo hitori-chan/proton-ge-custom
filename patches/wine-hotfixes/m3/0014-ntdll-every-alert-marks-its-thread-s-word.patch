@@ -1,0 +1,25 @@
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3765,15 +3765,14 @@
+ #ifdef USE_FUTEX
+     {
+         LONG *futex = &entry->futex;
+-        if (!(InterlockedExchange( futex, 1 ) & 0x7fffffff))
++        if (!(InterlockedExchange( futex, 1 ) & 0x7fffffff)) futex_wake_one( futex );
++        /* Every alert marks the word: one that finds another there takes that one's mark away with its exchange,
++         * and the woken thread waits for a mark. */
++        if (alert_simulate_sched_quantum) do
+         {
+-            futex_wake_one( futex );
+-            if (alert_simulate_sched_quantum) do
+-            {
+-                if (InterlockedCompareExchange( futex, 0x80000001, 1 ) == 1) break;
+-                if (InterlockedCompareExchange( futex, 0x80000000, 0 ) == 0) break;
+-            } while (!(ReadAcquire( futex ) & 0x80000000));
+-        }
++            if (InterlockedCompareExchange( futex, 0x80000001, 1 ) == 1) break;
++            if (InterlockedCompareExchange( futex, 0x80000000, 0 ) == 0) break;
++        } while (!(ReadAcquire( futex ) & 0x80000000));
+         return STATUS_SUCCESS;
+     }
+ #elif defined(HAVE_KQUEUE)
