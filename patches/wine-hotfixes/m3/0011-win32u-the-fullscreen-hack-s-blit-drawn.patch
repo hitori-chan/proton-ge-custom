@@ -6,8 +6,9 @@ images. Mesa does not compress those, and the display takes only linear and comp
 frame. The plain blit is now one triangle into images that are only rendered to. FSR still computes.
 
 It samples at each pixel's centre: the old shader was half a source pixel off and blended the border with black. A present
-from a queue without graphics submits the blit on a graphics queue. The game's own images carry the list of their view
-formats, without which a mutable image is not compressed either.
+from a queue without graphics submits the blit on a graphics queue; once a swapchain may do that, the application's own
+submits, sparse binds and waits for a queue take the lock that it submits under. The game's own images carry the list of
+their view formats, without which a mutable image is not compressed either.
 
 Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 fps (the panel's rate), 1 % low 62-63 -> 107-110,
 0.54-0.56 -> 0.51-0.53 J a frame.
@@ -22,7 +23,122 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  };
  
  struct fs_comp_pipeline
-@@ -481,6 +482,7 @@
+@@ -368,12 +369,112 @@
+ 
+ /* Serializes the producer's cross-thread queue submits and device idles. */
+ static pthread_mutex_t producer_device_lock = PTHREAD_MUTEX_INITIALIZER;
+-/* Set once a managed swapchain exists. From then on, the application's own
++/* Set once a managed swapchain exists, or one whose scaled picture is drawn on
++ * another queue than it is presented from. From then on, the application's own
+  * submits take producer_device_lock too: managed_acquire() submits to the
+  * application's queue from the acquiring thread, which may not be the thread
+  * the application submits from, and the application has no way to
+- * synchronize with that. */
++ * synchronize with that. The same goes for a picture that is drawn for a
++ * present on a queue without graphics. */
+ static BOOL managed_queue_lock_needed;
++/* Set with a managed swapchain alone, whose acquires submit to a queue that the application may present on. Only then
++ * is the lock held over the host's present: a layer's frame limiter may sleep there. */
++static BOOL managed_swapchain_exists;
++/* The loader's own, which find the device by the queue. The two below stand in for them in struct vulkan_device, so
++ * that the thunks of winevulkan, as they are, call them. */
++static PFN_vkQueueBindSparse p_vkQueueBindSparse;
++static PFN_vkQueueWaitIdle p_vkQueueWaitIdle;
++
++/* the devices, to find a host queue's */
++struct device_entry
++{
++    struct list entry;
++    struct vulkan_device *device;
++};
++static struct list device_entries = LIST_INIT( device_entries );
++static pthread_mutex_t device_entries_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void add_device_entry( struct vulkan_device *device )
++{
++    struct device_entry *entry;
++
++    if (!(entry = malloc( sizeof(*entry) ))) return;
++    entry->device = device;
++    pthread_mutex_lock( &device_entries_lock );
++    list_add_head( &device_entries, &entry->entry );
++    pthread_mutex_unlock( &device_entries_lock );
++}
++
++static void remove_device_entry( struct vulkan_device *device )
++{
++    struct device_entry *entry;
++
++    pthread_mutex_lock( &device_entries_lock );
++    LIST_FOR_EACH_ENTRY( entry, &device_entries, struct device_entry, entry )
++    {
++        if (entry->device != device) continue;
++        list_remove( &entry->entry );
++        free( entry );
++        break;
++    }
++    pthread_mutex_unlock( &device_entries_lock );
++}
++
++static struct vulkan_device *device_from_host_queue( VkQueue host_queue )
++{
++    struct vulkan_device *device = NULL;
++    struct device_entry *entry;
++
++    pthread_mutex_lock( &device_entries_lock );
++    LIST_FOR_EACH_ENTRY( entry, &device_entries, struct device_entry, entry )
++    {
++        for (uint64_t i = 0; i < entry->device->queue_count && !device; i++)
++            if (entry->device->queues[i].host.queue == host_queue) device = entry->device;
++        if (device) break;
++    }
++    pthread_mutex_unlock( &device_entries_lock );
++    return device;
++}
++
++static VkResult locked_vkQueueBindSparse( VkQueue host_queue, uint32_t count, const VkBindSparseInfo *infos, VkFence host_fence )
++{
++    VkResult res;
++
++    if (!__atomic_load_n( &managed_queue_lock_needed, __ATOMIC_ACQUIRE ))
++        return p_vkQueueBindSparse( host_queue, count, infos, host_fence );
++
++    pthread_mutex_lock( &producer_device_lock );
++    res = p_vkQueueBindSparse( host_queue, count, infos, host_fence );
++    pthread_mutex_unlock( &producer_device_lock );
++    return res;
++}
++
++/* Submits under the lock, if there is something to submit, and waits outside of it for the queue to be done: the queue
++ * may be waiting for what another thread is about to submit, which takes the lock too. */
++static VkResult submit_and_wait( struct vulkan_device *device, VkQueue host_queue, const VkSubmitInfo *submit )
++{
++    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    VkFence fence;
++    VkResult res;
++
++    if ((res = device->p_vkCreateFence( device->host.device, &fence_info, NULL, &fence ))) return res;
++    pthread_mutex_lock( &producer_device_lock );
++    res = device->p_vkQueueSubmit( host_queue, submit ? 1 : 0, submit, fence );
++    pthread_mutex_unlock( &producer_device_lock );
++    if (!res) res = device->p_vkWaitForFences( device->host.device, 1, &fence, VK_TRUE, UINT64_MAX );
++    device->p_vkDestroyFence( device->host.device, fence, NULL );
++    return res;
++}
++
++static VkResult locked_vkQueueWaitIdle( VkQueue host_queue )
++{
++    struct vulkan_device *device;
++
++    if (!__atomic_load_n( &managed_queue_lock_needed, __ATOMIC_ACQUIRE ) || !(device = device_from_host_queue( host_queue )))
++        return p_vkQueueWaitIdle( host_queue );
++    return submit_and_wait( device, host_queue, NULL );
++}
++
+ static LONGLONG managed_next_producer_id;
+ 
+ enum wine_managed_consumer_state
+@@ -481,6 +582,7 @@
      VkFormat format;
      struct fs_hack_upscaler upscaler;
  
@@ -30,7 +146,32 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      struct fs_comp_pipeline blit_pipeline;
      struct fs_comp_pipeline fsr_easu_pipeline;
      struct fs_comp_pipeline fsr_rcas_pipeline;
-@@ -3375,6 +3377,83 @@
+@@ -2021,6 +2123,8 @@
+     if (!device->p_##name) TRACE( "Device proc %s not found.\n", #name );
+     ALL_VK_DEVICE_FUNCS
+ #undef USE_VK_FUNC
++    if (device->p_vkQueueBindSparse && p_vkQueueBindSparse) device->p_vkQueueBindSparse = locked_vkQueueBindSparse;
++    if (device->p_vkQueueWaitIdle && p_vkQueueWaitIdle) device->p_vkQueueWaitIdle = locked_vkQueueWaitIdle;
+ 
+     /* NULL if a layer above doesn't forward unknown names, then HDR keeps the old path. */
+     if (CONTAINING_RECORD( instance, struct instance, obj )->hdr_colorspace_layer)
+@@ -2034,6 +2138,7 @@
+     for (struct vulkan_queue *queue = device->queues; queue < device->queues + device->queue_count; queue++)
+         instance->p_insert_object( instance, &queue->obj );
+     instance->p_insert_object( instance, &device->obj );
++    add_device_entry( device );
+ 
+ failed:
+     if (res)
+@@ -2073,6 +2178,7 @@
+         free( op );
+     }
+ 
++    remove_device_entry( device );
+     device->p_vkDestroyDevice( device->host.device, NULL /* pAllocator */ );
+     for (i = 0; i < device->queue_count; i++)
+         instance->p_remove_object( instance, &device->queues[i].obj );
+@@ -3375,6 +3481,83 @@
      0x0000005b, 0x00000021, 0x00040063, 0x00000056, 0x0000005a, 0x0000005b, 0x000100fd, 0x00010038,
  };
  
@@ -114,7 +255,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  static void destroy_pipeline(struct vulkan_device *device, struct fs_comp_pipeline *pipeline)
  {
      device->p_vkDestroyPipeline(device->host.device, pipeline->pipeline, NULL);
-@@ -3814,8 +3893,243 @@
+@@ -3814,8 +3997,243 @@
      return res;
  }
  
@@ -358,7 +499,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      device->p_vkDestroyImageView( device->host.device, hack->user_view, NULL );
      device->p_vkDestroyImageView(device->host.device, hack->swapchain_view, NULL);
      device->p_vkDestroyImageView(device->host.device, hack->fsr_view, NULL);
-@@ -3840,6 +4154,24 @@
+@@ -3840,6 +4258,24 @@
      VkPhysicalDeviceMemoryProperties memProperties;
      VkImageViewCreateInfo viewInfo = {0};
      uint32_t count, i = 0, user_memory_type = -1;
@@ -383,7 +524,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
      if ((res = device->p_vkGetSwapchainImagesKHR( device->host.device, swapchain->obj.host.swapchain, &count, NULL )))
      {
-@@ -3896,6 +4228,9 @@
+@@ -3896,6 +4332,9 @@
          else if (createinfo->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)
              imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
  
@@ -393,7 +534,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          if ((res = device->p_vkCreateImage( device->host.device, &imageInfo, NULL, &hack->user_image )))
          {
              ERR( "vkCreateImage failed: %d\n", res );
-@@ -3966,7 +4301,7 @@
+@@ -3966,7 +4405,7 @@
          viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
          viewInfo.image = swapchain->fs_hack_images[i].user_image;
          viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -402,7 +543,31 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
          viewInfo.subresourceRange.baseMipLevel = 0;
          viewInfo.subresourceRange.levelCount = 1;
-@@ -5611,6 +5946,14 @@
+@@ -4731,6 +5170,7 @@
+     managed->usage = create_info->imageUsage;
+     managed->discard = TRUE;
+     if (device->queue_count) managed->signal_queue = device->queues[0].host.queue;
++    __atomic_store_n( &managed_swapchain_exists, TRUE, __ATOMIC_RELEASE );
+     __atomic_store_n( &managed_queue_lock_needed, TRUE, __ATOMIC_RELEASE );
+     managed->p_vkWaitForFences = (void *)p_vkGetDeviceProcAddr(
+             device->host.device, "vkWaitForFences" );
+@@ -5116,6 +5556,7 @@
+ 
+     /* Pick the signal queue (first host queue) for empty acquire-signal submits. */
+     if (device->queue_count) managed->signal_queue = device->queues[0].host.queue;
++    __atomic_store_n( &managed_swapchain_exists, TRUE, __ATOMIC_RELEASE );
+     __atomic_store_n( &managed_queue_lock_needed, TRUE, __ATOMIC_RELEASE );
+ 
+     /* Per-frame fence to gate export on just this frame's render (see managed_present). */
+@@ -5553,6 +5994,7 @@
+     swapchain->surface = surface;
+     swapchain->extents = managed->extents;
+     swapchain->managed = managed;
++    swapchain->fshack_dpi = 0; /* it has no images of the fullscreen hack's */
+     swapchain->presentation_generation =
+             ReadAcquire( &surface->client->presentation_generation );
+     instance->p_insert_object( instance, &swapchain->obj.obj );
+@@ -5611,6 +6053,21 @@
      return found;
  }
  
@@ -414,10 +579,17 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
 +    return NULL;
 +}
 +
++static BOOL has_queue_without_graphics( struct vulkan_device *device )
++{
++    for (uint32_t i = 0; i < device->queue_count; i++)
++        if (!(device->queue_props[device->queues[i].info.queueFamilyIndex].queueFlags & VK_QUEUE_GRAPHICS_BIT)) return TRUE;
++    return FALSE;
++}
++
  /* Host layers such as MangoHud and the Steam overlay only see the host swapchain
   * colorspace, and draw SDR colors into a pass-through HDR swapchain. Keep a native
   * HDR10/scRGB colorspace when the host can present it, and only fall back to the
-@@ -5647,7 +5990,7 @@
+@@ -5647,7 +6104,7 @@
      BOOL presentation_owner, native_hdr, hdr_layer_override;
      RECT client_rect;
      VkResult res;
@@ -426,7 +598,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      float sharpness;
  
      if (!NtUserIsWindow( surface->hwnd ))
-@@ -5699,10 +6042,12 @@
+@@ -5699,10 +6156,14 @@
      if (presentation_owner && !swapchain->fshack_unsupported &&
          (swapchain->fshack_dpi = surface_get_fshack_dpi( surface )))
      {
@@ -434,6 +606,8 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
 +        swapchain->upscaler.is_fsr = fs_hack_is_fsr(&lite, &sharpness);
 +        draw = !swapchain->upscaler.is_fsr && get_graphics_queue( device ) &&
 +               host_surface_supports_format( physical_device, surface, VK_FORMAT_B8G8R8A8_SRGB, create_info->imageColorSpace );
++        /* a present on a queue without graphics draws on another one, which the application may be submitting to */
++        if (draw && has_queue_without_graphics( device )) __atomic_store_n( &managed_queue_lock_needed, TRUE, __ATOMIC_RELEASE );
 +        if (!draw && !(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
              FIXME( "Swapchain does not support required VK_IMAGE_USAGE_STORAGE_BIT\n" );
  
@@ -441,7 +615,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          swapchain->upscaler.fsr.lite = lite;
          swapchain->upscaler.fsr.sharpness = sharpness;
          swapchain->host_extents = capabilities.minImageExtent;
-@@ -5715,8 +6060,8 @@
+@@ -5715,8 +6176,8 @@
              swapchain->host_extents.height = client_rect.bottom - client_rect.top;
          }
          create_info_host.imageExtent = swapchain->host_extents;
@@ -452,7 +626,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
          swapchain->format = create_info_host.imageFormat;
  
-@@ -5928,7 +6273,7 @@
+@@ -5930,7 +6391,7 @@
              return res;
          }
  
@@ -461,7 +635,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          {
              ERR( "creating blit images failed: %d\n", res );
              device->p_vkDestroySwapchainKHR( device->host.device, swapchain->obj.host.swapchain, NULL );
-@@ -5940,8 +6285,9 @@
+@@ -5942,8 +6403,9 @@
              return res;
          }
  
@@ -473,7 +647,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      }
  
      set_window_pixel_format( surface->hwnd, -1, TRUE );
-@@ -5985,6 +6331,7 @@
+@@ -5987,6 +6449,7 @@
          destroy_pipeline(device, &swapchain->blit_pipeline);
          destroy_pipeline(device, &swapchain->fsr_easu_pipeline);
          destroy_pipeline(device, &swapchain->fsr_rcas_pipeline);
@@ -481,7 +655,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          device->p_vkDestroyDescriptorSetLayout( device->host.device, swapchain->descriptor_set_layout, NULL );
          device->p_vkDestroyDescriptorPool( device->host.device, swapchain->descriptor_pool, NULL );
          device->p_vkDestroySampler( device->host.device, swapchain->sampler, NULL );
-@@ -6646,6 +6993,54 @@
+@@ -6648,6 +7111,54 @@
      return VK_SUCCESS;
  }
  
@@ -536,7 +710,29 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  /* Consume present waits once before all managed presents. */
  static VkResult managed_present_consume_waits( struct vulkan_device *device, struct vulkan_queue *queue,
                                                 struct wine_managed_swapchain *managed,
-@@ -6960,6 +7355,13 @@
+@@ -6669,15 +7180,15 @@
+     if (managed && managed->present_fence && managed->p_vkWaitForFences && managed->p_vkResetFences)
+         fence = managed->present_fence;
+ 
+-    pthread_mutex_lock( &producer_device_lock );
+-    res = device->p_vkQueueSubmit( queue->host.queue, 1, &submit, fence );
+-    if (res == VK_SUCCESS && !fence) res = device->p_vkDeviceWaitIdle( device->host.device );
+-    pthread_mutex_unlock( &producer_device_lock );
+-    if (res == VK_SUCCESS && fence)
++    if (fence)
+     {
+-        res = managed->p_vkWaitForFences( device->host.device, 1, &fence, VK_TRUE, UINT64_MAX );
++        pthread_mutex_lock( &producer_device_lock );
++        res = device->p_vkQueueSubmit( queue->host.queue, 1, &submit, fence );
++        pthread_mutex_unlock( &producer_device_lock );
++        if (res == VK_SUCCESS) res = managed->p_vkWaitForFences( device->host.device, 1, &fence, VK_TRUE, UINT64_MAX );
+         if (res == VK_SUCCESS) res = managed->p_vkResetFences( device->host.device, 1, &fence );
+     }
++    else res = submit_and_wait( device, queue->host.queue, &submit );
+     if (stages != stack_stages) free( stages );
+     return res;
+ }
+@@ -6962,6 +7473,13 @@
      return VK_SUCCESS;
  }
  
@@ -550,7 +746,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
  #define win32u_vk_find_struct(s, t) win32u_vk_find_struct_((void *)s, VK_STRUCTURE_TYPE_##t)
  static void *win32u_vk_find_struct_(void *s, VkStructureType t)
-@@ -7009,7 +7411,7 @@
+@@ -7011,7 +7529,7 @@
  {
      VkPresentInfoKHR present_info_data = *client_present_info;
      VkPresentInfoKHR *present_info = &present_info_data;
@@ -559,7 +755,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      struct vulkan_device *device = queue->device;
      VkResult res = VK_ERROR_OUT_OF_HOST_MEMORY;
      const VkSwapchainKHR *client_swapchains;
-@@ -7047,6 +7449,13 @@
+@@ -7049,6 +7567,13 @@
      memset( throttled, 0, present_info->swapchainCount * sizeof(*throttled) );
      present_mode_info = find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR );
  
@@ -573,7 +769,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
      {
          struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
-@@ -7055,20 +7464,21 @@
+@@ -7057,20 +7582,21 @@
          if (!swapchain->fshack_dpi) continue;
          blit_sema = hack->blit_finished;
  
@@ -602,7 +798,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          }
  
          blit_cmds[blit_count++] = hack->cmd;
-@@ -7198,7 +7608,7 @@
+@@ -7200,7 +7726,7 @@
  
          /* Serialize with every other host-queue op (external sync). */
          pthread_mutex_lock( &producer_device_lock );
@@ -611,3 +807,45 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          pthread_mutex_unlock( &producer_device_lock );
  
          present_info->waitSemaphoreCount = 1;
+@@ -7242,9 +7768,13 @@
+             host_info.pImageIndices = image_indices;
+ 
+             if (host_resumes) device_restart_frame_pacing( device );
+-            pthread_mutex_lock( &producer_device_lock );
+-            res = device->p_vkQueuePresentKHR( queue->host.queue, &host_info );
+-            pthread_mutex_unlock( &producer_device_lock );
++            if (__atomic_load_n( &managed_swapchain_exists, __ATOMIC_ACQUIRE ))
++            {
++                pthread_mutex_lock( &producer_device_lock );
++                res = device->p_vkQueuePresentKHR( queue->host.queue, &host_info );
++                pthread_mutex_unlock( &producer_device_lock );
++            }
++            else res = device->p_vkQueuePresentKHR( queue->host.queue, &host_info );
+ 
+ host_present_done:
+             if (image_indices != image_indices_buffer) free( image_indices );
+@@ -7285,12 +7815,9 @@
+     {
+         VkResult hidden_res = res < VK_SUCCESS ? res : VK_SUCCESS;
+ 
+-        if (hidden_res == VK_SUCCESS)
+-        {
+-            pthread_mutex_lock( &producer_device_lock );
+-            hidden_res = device->p_vkDeviceWaitIdle( device->host.device );
+-            pthread_mutex_unlock( &producer_device_lock );
+-        }
++        /* Whatever draws the images is ahead of this on the queue that presents, or waited for there. The device's other
++         * queues are not ours to wait for: the application may be submitting to them. */
++        if (hidden_res == VK_SUCCESS) hidden_res = submit_and_wait( device, queue->host.queue, NULL );
+ 
+         for (uint32_t k = 0; k < hidden_count; k++)
+         {
+@@ -8766,6 +9293,8 @@
+ 
+     LOAD_FUNCPTR( vkGetDeviceProcAddr );
+     LOAD_FUNCPTR( vkGetInstanceProcAddr );
++    LOAD_FUNCPTR( vkQueueBindSparse );
++    LOAD_FUNCPTR( vkQueueWaitIdle );
+ #undef LOAD_FUNCPTR
+ 
+     driver_funcs = &lazydrv_funcs;
