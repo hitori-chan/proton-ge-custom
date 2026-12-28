@@ -1,38 +1,62 @@
+--- a/dlls/kernelbase/thread.c
++++ b/dlls/kernelbase/thread.c
+@@ -705,7 +705,10 @@
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH SwitchToThread(void)
+ {
+-    return (NtYieldExecution() != STATUS_NO_YIELD_PERFORMED);
++    static const LARGE_INTEGER zero;
++
++    /* as Sleep( 0 ): ntdll makes a spin on either sleep a little, which NtYieldExecution() alone does not */
++    return (NtDelayExecution( FALSE, &zero ) != STATUS_NO_YIELD_PERFORMED);
+ }
+ 
+ 
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -2428,7 +2428,11 @@
- {
- #ifdef HAVE_SCHED_YIELD
- #ifdef RUSAGE_THREAD
+@@ -2608,6 +2608,27 @@
+ #endif
+ }
+ 
++/* The yield of a thread that may be spinning: SwitchToThread(), Sleep( 0 ). A spin keeps its CPU busy at its top clock
++ * for nothing once nothing else wants it. Past a short spin give the CPU up for a moment, as an adaptive lock blocks
++ * after spinning. The status stays that of the yield: a loop that yields until nothing else is ready has to end. */
++static NTSTATUS yield_in_spin(void)
++{
 +    /* yields in a row that found nothing else to run, each within 100 us of the last */
 +    static __thread unsigned int idle_run;
 +    static __thread ULONGLONG idle_last;
-     struct rusage u1, u2;
-+    ULONGLONG now;
-     int ret;
- 
-     ret = getrusage( RUSAGE_THREAD, &u1 );
-@@ -2436,7 +2440,22 @@
-     sched_yield();
- #ifdef RUSAGE_THREAD
-     if (!ret) ret = getrusage( RUSAGE_THREAD, &u2 );
--    if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw) return STATUS_NO_YIELD_PERFORMED;
-+    if (!ret && u1.ru_nvcsw == u2.ru_nvcsw && u1.ru_nivcsw == u2.ru_nivcsw)
-+    {
-+        /* A spin on SwitchToThread keeps its CPU busy at its top clock for nothing once nothing else wants
-+         * it: past a short spin, give the CPU up for a moment, as an adaptive lock blocks after spinning */
-+        now = monotonic_counter();
-+        idle_run = now - idle_last < 1000 ? idle_run + 1 : 0;
-+        idle_last = now;
-+        if (idle_run < 64) return STATUS_NO_YIELD_PERFORMED;
-+        {
-+            static const struct timespec t = { 0, 1000 };
++    static const struct timespec t = { 0, 1000 };
++    NTSTATUS status = NtYieldExecution();
++    ULONGLONG now = monotonic_counter();
 +
-+            nanosleep( &t, NULL );
-+            idle_last = monotonic_counter();
-+        }
-+    }
-+    else idle_run = 0;
- #endif
-     return STATUS_SUCCESS;
- #else
++    idle_run = status == STATUS_NO_YIELD_PERFORMED && now - idle_last < 1000 ? idle_run + 1 : 0;
++    idle_last = now;
++    if (idle_run < 64) return status;
++    nanosleep( &t, NULL );
++    idle_last = monotonic_counter();
++    return status;
++}
++
++
+ 
+ /******************************************************************
+  *		NtDelayExecution (NTDLL.@)
+@@ -2664,7 +2685,7 @@
+ 
+         /* Note that we yield after establishing the desired timeout, but
+            we only care about the result of the yield for zero timeouts */
+-        status = NtYieldExecution();
++        status = when ? NtYieldExecution() : yield_in_spin();
+         if (!when) return status;
+ 
+         for (;;)
+@@ -3853,7 +3874,7 @@
+             if (!(value & 0x80000000))
+             {
+                 while (!ReadAcquire( futex ))
+-                    NtYieldExecution();
++                    yield_in_spin();
+             }
+             usleep( 0 );
+         }

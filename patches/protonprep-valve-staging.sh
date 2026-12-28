@@ -1313,7 +1313,7 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/wined3d-dont-access-the-swapchains-of-the-device-on-the-idle-command-stream-thread.patch"
 
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
-    # thread's host side took, NtYieldExecution sleeping, Wine as a 4K process on a kernel with per-process page sizes,
+    # thread's host side took, a spin that yields sleeping, Wine as a 4K process on a kernel with per-process page sizes,
     # an ARM64EC library's imports called without a check of each call (the proton script turns it on), and memmove with
     # vector registers
     echo "WINE: -AARCH64- our ntdll fixes"
