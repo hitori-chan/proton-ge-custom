@@ -1,0 +1,69 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] win32u: the display driver loaded ahead of Vulkan's one-time start
+
+A program whose first call into win32u is vkCreateInstance (or vkEnumerateInstanceExtensionProperties,
+D3DKMTOpenAdapterFromLuid) waited for itself for good when it was the first of its Wine session, before anything had
+listed the display devices in the registry.
+
+What waited for what, on one thread:
+
+  __wine_get_vulkan_driver    pthread_once: vulkan_init_once
+    driver_funcs->p_map_instance_extensions, still the lazy one
+      vulkan_driver_load      pthread_once: vulkan_driver_init
+        user_driver->pVulkanInit, still the lazy one: load_driver
+          update_display_cache: no devices in the registry, so the GPUs are asked
+            get_d3dkmt_vulkan_instance    pthread_once: d3dkmt_init_vulkan
+              vulkan_instance_create
+                __wine_get_vulkan_driver  the first pthread_once again
+
+With a host driver that names no instance extension vulkan_init_once leaves early, and the program's own
+vkCreateInstance comes to the second pthread_once twice in the same way. D3DKMT first comes to the third.
+
+A program that asks for the screen or a window first was never caught: load_driver ran outside all three, so the instance
+that lists the GPUs was the first and only one to go through them. Now that is the order for every program: both ways in
+load the driver, and with it list the devices, before their pthread_once.
+
+Why the other way round cannot stop either:
+- load_display_driver leaves a driver or the null driver in user_driver, never the lazy one, so the calls back into
+  these two functions from update_display_cache find it loaded and go straight on; there is no second load_driver;
+- with the driver loaded the three always nest in one order: d3dkmt_init_vulkan, vulkan_init_once, vulkan_driver_init.
+  The last calls the driver's VulkanInit, which in X11's and Wayland's only returns a table. Nothing inside any of them
+  loads the driver, lists the devices or takes display_lock, so a thread that holds one waits for no one but a holder of
+  a later one;
+- display_lock is not held while the GPUs are asked (an earlier patch of this tree).
+
+Still open, as before: Wayland's driver failing its own start puts the lazy driver back for a moment, and a second thread
+that comes just then takes the old way.
+
+vulkan_init_in_progress still covers the load, so a Vulkan program gets no overlay instance of its own, as before.
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -41,6 +41,7 @@
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "win32u_private.h"
++#include "ntgdi_private.h"
+ #include "ntuser_private.h"
+ #include "wine/hwnd_dmabuf.h"
+ 
+@@ -9246,6 +9247,9 @@
+     }
+ 
+     InterlockedIncrement( &vulkan_init_active );
++    /* vulkan_init_once asks the display driver for its extensions. Its first use loads it and lists the GPUs, with a
++     * Vulkan instance that comes back here: all that before the pthread_once, which would wait for itself. */
++    get_display_driver();
+     pthread_once( &init_once, vulkan_init_once );
+     InterlockedDecrement( &vulkan_init_active );
+     if (!vulkan_handle) return NULL;
+--- a/dlls/win32u/d3dkmt.c
++++ b/dlls/win32u/d3dkmt.c
+@@ -517,6 +517,7 @@
+ struct vulkan_instance *get_d3dkmt_vulkan_instance(void)
+ {
+     static pthread_once_t once = PTHREAD_ONCE_INIT;
++    get_display_driver(); /* the list of the GPUs that its first use makes takes this instance */
+     pthread_once( &once, d3dkmt_init_vulkan );
+     return d3dkmt_vulkan_instance;
+ }
