@@ -1316,6 +1316,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: don't repeat unchanged pointer constraint requests"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-repeat-unchanged-pointer-constraint-requests.patch"
 
+    # https://github.com/GloriousEggroll/proton-ge-custom/issues/1191
+    echo "WINE: -PENDING- winewayland: show videos and 3D content in child windows of a window that renders itself"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-cover-the-client-surfaces-of-child-windows.patch"
+
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
     # thread's host side took, a spin that yields sleeping, Wine as a 4K process on a kernel with per-process page sizes,
     # an ARM64EC library's imports called without a check of each call (the proton script turns it on), and memmove with
