@@ -7,7 +7,7 @@ that pool was never destroyed.
 ---
 --- a/dlls/win32u/vulkan.c
 +++ b/dlls/win32u/vulkan.c
-@@ -573,7 +573,8 @@
+@@ -620,7 +620,8 @@
      UINT fshack_dpi;
      BOOL fshack_unsupported;        /* the compositor scales this swapchain */
      VkExtent2D host_extents;
@@ -17,7 +17,7 @@ that pool was never destroyed.
      VkDeviceMemory user_image_memory, fsr_image_memory;
      uint32_t n_images;
      struct fs_hack_image *fs_hack_images; /* struct fs_hack_image[n_images] */
-@@ -4285,7 +4286,9 @@
+@@ -4332,7 +4333,9 @@
      }
  
      real_images = malloc( count * sizeof(VkImage) );
@@ -28,7 +28,7 @@ that pool was never destroyed.
      swapchain->fs_hack_images = calloc( count, sizeof(struct fs_hack_image) );
      if (!real_images || !swapchain->cmd_pools || !swapchain->fs_hack_images) goto fail;
  
-@@ -6441,7 +6444,7 @@
+@@ -6487,7 +6490,7 @@
          {
              destroy_fs_hack_image( device, swapchain, &swapchain->fs_hack_images[i] );
          }

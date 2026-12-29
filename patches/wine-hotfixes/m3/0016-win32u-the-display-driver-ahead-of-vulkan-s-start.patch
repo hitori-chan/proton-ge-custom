@@ -37,26 +37,6 @@ that comes just then takes the old way.
 
 vulkan_init_in_progress still covers the load, so a Vulkan program gets no overlay instance of its own, as before.
 ---
---- a/dlls/win32u/vulkan.c
-+++ b/dlls/win32u/vulkan.c
-@@ -41,6 +41,7 @@
- #include "ntstatus.h"
- #define WIN32_NO_STATUS
- #include "win32u_private.h"
-+#include "ntgdi_private.h"
- #include "ntuser_private.h"
- #include "wine/hwnd_dmabuf.h"
- 
-@@ -9246,6 +9247,9 @@
-     }
- 
-     InterlockedIncrement( &vulkan_init_active );
-+    /* vulkan_init_once asks the display driver for its extensions. Its first use loads it and lists the GPUs, with a
-+     * Vulkan instance that comes back here: all that before the pthread_once, which would wait for itself. */
-+    get_display_driver();
-     pthread_once( &init_once, vulkan_init_once );
-     InterlockedDecrement( &vulkan_init_active );
-     if (!vulkan_handle) return NULL;
 --- a/dlls/win32u/d3dkmt.c
 +++ b/dlls/win32u/d3dkmt.c
 @@ -517,6 +517,7 @@
@@ -67,3 +47,23 @@ vulkan_init_in_progress still covers the load, so a Vulkan program gets no overl
      pthread_once( &once, d3dkmt_init_vulkan );
      return d3dkmt_vulkan_instance;
  }
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -41,6 +41,7 @@
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+ #include "win32u_private.h"
++#include "ntgdi_private.h"
+ #include "ntuser_private.h"
+ #include "wine/hwnd_dmabuf.h"
+ 
+@@ -9405,6 +9406,9 @@
+     }
+ 
+     InterlockedIncrement( &vulkan_init_active );
++    /* vulkan_init_once asks the display driver for its extensions. Its first use loads it and lists the GPUs, with a
++     * Vulkan instance that comes back here: all that before the pthread_once, which would wait for itself. */
++    get_display_driver();
+     pthread_once( &init_once, vulkan_init_once );
+     InterlockedDecrement( &vulkan_init_active );
+     if (!vulkan_handle) return NULL;
