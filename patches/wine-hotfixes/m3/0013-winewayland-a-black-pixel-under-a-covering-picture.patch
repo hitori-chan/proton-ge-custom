@@ -8,11 +8,12 @@ output's the parent is what shows beside the picture, and all of it there is bla
 
 While a fullscreen window's client is stacked above it and has shown a frame, the parent keeps the black pixel. What is painted
 under it is kept as the window's latest contents, and is attached, all of it damaged, by the commit that uncovers it: the client
-goes, goes below for content drawn over it, the window leaves fullscreen, or the compositor suspends it.
+goes, goes below for content drawn over it or beside a child window's picture (GE's patch for issue 1191), the window leaves
+fullscreen, or the compositor suspends it.
 ---
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
-@@ -4263,6 +4263,41 @@ static BOOL wayland_surface_attach_opaque_carrier(struct wayland_surface *surfac
+@@ -4293,6 +4293,41 @@ static BOOL wayland_surface_attach_opaque_carrier(struct wayland_surface *surfac
      return wayland_surface_attach_carrier(surface, TRUE, TRUE);
  }
  
@@ -54,7 +55,7 @@ goes, goes below for content drawn over it, the window leaves fullscreen, or the
  static BOOL wayland_surface_replace_direct_dmabuf_with_transparent_shm(struct wayland_surface *surface)
  {
      struct wayland_hwnd_dmabuf_surface *direct = surface->direct_dmabuf_surface;
-@@ -4838,6 +4873,8 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
+@@ -4868,6 +4903,8 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
          else if (wayland_surface_has_hwnd_dmabuf_content(surface))
              wayland_surface_attach_transparent_carrier(surface);
      }
@@ -63,7 +64,21 @@ goes, goes below for content drawn over it, the window leaves fullscreen, or the
  
      /* Commit and arm the next vsync only when something changed. An idle window costs nothing. */
      /* Commit the parent to apply subsurface stacking. No frame callback: import is
-@@ -6512,12 +6549,21 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+@@ -6550,11 +6587,12 @@ static void wayland_surface_update_owner_stacking(struct wayland_win_data *tople
+           debugstr_client_surface(&owner->client), stack_above_parent ? "above" : "below");
+     wayland_client_surface_stack(surface, owner, stack_above_parent);
+     if (!stack_above_parent) wayland_surface_request_client_restack(toplevel_data);
+-    if (!toplevel_data->window_contents)
++    if (!toplevel_data->window_contents || wayland_surface_contents_hidden(surface, toplevel_data))
+     {
+         if (stack_above_parent) wayland_surface_attach_opaque_carrier(surface);
+         else wayland_surface_attach_transparent_carrier(surface);
+     }
++    else wayland_surface_show_contents(surface, toplevel_data);
+     wl_surface_commit(surface->wl_surface);
+ }
+ 
+@@ -6571,12 +6609,21 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
      HWND hwnd = client->client.hwnd;
      RECT client_rect, dst;
      struct wayland_child_visibility_info visibility;
@@ -86,15 +101,17 @@ goes, goes below for content drawn over it, the window leaves fullscreen, or the
          wayland_client_surface_cancel_frame_callback(client);
  
          if (client->wl_subsurface)
-@@ -6654,13 +6700,18 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+@@ -6715,15 +6762,19 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
  
      /* Subsurface position and stacking are double-buffered on the parent.
       * Avoid a no-op parent commit after every client present. */
 -    if (wayland_surface_reconfigure_client(surface, client, &client_rect,
 -                                           stack_above_parent))
 -        wl_surface_commit(surface->wl_surface);
+-
 +    changed = wayland_surface_reconfigure_client(surface, client, &client_rect,
 +                                                 stack_above_parent);
+     if (hwnd != toplevel) wayland_surface_update_owner_stacking(toplevel_data, surface);
 +    opaque = wayland_client_surface_carrier_opaque(toplevel_data, surface, client, stack_above_parent);
 +    hidden = opaque && wayland_surface_contents_hidden(surface, toplevel_data);
 +
@@ -112,7 +129,7 @@ goes, goes below for content drawn over it, the window leaves fullscreen, or the
              wayland_surface_attach_transparent_carrier(surface);
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
-@@ -706,6 +706,7 @@ BOOL wayland_surface_client_is_unmaskable(struct wayland_surface *surface);
+@@ -708,6 +708,7 @@ BOOL wayland_surface_client_is_unmaskable(struct wayland_surface *surface);
  void wayland_surface_sync_window_regions(struct wayland_surface *surface,
                                           struct window_surface *window_surface);
  BOOL wayland_surface_attach_transparent_carrier(struct wayland_surface *surface);
