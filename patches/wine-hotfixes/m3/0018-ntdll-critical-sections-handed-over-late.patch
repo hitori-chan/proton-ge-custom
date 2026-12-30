@@ -1,0 +1,393 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Subject: [PATCH] ntdll: a critical section handed over late, for Grim Dawn
+
+One function of the game's archive reader leaves the reader's critical section and clears the reader's busy mark after
+it, a call and a store later. A thread that gets the section in between is refused, copies from the null pointer it got,
+and the game's crash reporter then waits for good: the loading screen stands.
+
+Wine's delay for woken threads (by name) covers a thread that slept until the section was let go, and no other: one that
+comes to the section as it has just been let go, or that was about to sleep, is in at once. So the section itself keeps
+who left it last, and whoever gets it waits until that thread has come to a section again, or for 200 us. By the exe's
+name; WINE_CRIT_SECTION_HANDOVER=0 or 1 says otherwise. It is a second set of the functions, put in the place of
+ntdll's exports in that program alone: every other runs the code it ran before.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2806,6 +2806,28 @@ static void build_ntdll_module(void)
+ }
+ 
+ 
++/* give another of ntdll's functions out in the place of an exported one, before anything has been linked to it */
++static void replace_ntdll_export( const char *name, void *func )
++{
++    LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( node_ntdll->Modules.Flink, LDR_DATA_TABLE_ENTRY, NodeModuleLink );
++    HMODULE module = mod->DllBase;
++    const IMAGE_EXPORT_DIRECTORY *exports;
++    DWORD *functions, size;
++    SIZE_T protect_size = sizeof(*functions);
++    ULONG old_protect;
++    void *addr;
++    int ordinal;
++
++    exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size );
++    if (!exports || (ordinal = find_name_in_exports( module, exports, name )) == -1) return;
++    functions = get_rva( module, exports->AddressOfFunctions );
++    addr = functions + ordinal;
++    if (NtProtectVirtualMemory( GetCurrentProcess(), &addr, &protect_size, PAGE_READWRITE, &old_protect )) return;
++    functions[ordinal] = (char *)func - (char *)module;
++    NtProtectVirtualMemory( GetCurrentProcess(), &addr, &protect_size, old_protect, &old_protect );
++}
++
++
+ #ifdef _WIN64
+ /* convert PE header to 64-bit when loading a 32-bit IL-only module into a 64-bit process */
+ static BOOL convert_to_pe64( HMODULE module, const SECTION_IMAGE_INFORMATION *info )
+@@ -5223,6 +5245,17 @@ void loader_init( CONTEXT *context, void **entry )
+         update_load_config( wm->ldr.DllBase );
+ #endif
+ 
++        /* HACK: its archive reader is let go in two steps, one of them after the section it is used under is left */
++        if (get_env( L"WINE_CRIT_SECTION_HANDOVER", env_str, sizeof(env_str) ) ? env_str[0] == L'1' :
++            !wcsicmp( wm->ldr.BaseDllName.Buffer, L"Grim Dawn.exe" ))
++        {
++            ERR( "HACK: Handing critical sections over late.\n" );
++            init_crit_section_handover();
++            replace_ntdll_export( "RtlEnterCriticalSection", crit_section_handover_enter );
++            replace_ntdll_export( "RtlTryEnterCriticalSection", crit_section_handover_try_enter );
++            replace_ntdll_export( "RtlLeaveCriticalSection", crit_section_handover_leave );
++        }
++
+         if ((status = load_dll( NULL, L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
+         {
+             MESSAGE( "wine: could not load kernel32.dll, status %lx\n", status );
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -54,6 +54,10 @@ static const UINT_PTR page_size = 0x1000;
+ extern BOOL delay_heap_free;
+ extern BOOL heap_zero_hack;
+ extern BOOL heap_top_down_hack;
++extern void init_crit_section_handover(void);
++extern NTSTATUS WINAPI crit_section_handover_enter( RTL_CRITICAL_SECTION *crit );
++extern BOOL WINAPI crit_section_handover_try_enter( RTL_CRITICAL_SECTION *crit );
++extern NTSTATUS WINAPI crit_section_handover_leave( RTL_CRITICAL_SECTION *crit );
+ 
+ /* exceptions */
+ extern NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *context );
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -150,9 +150,13 @@ DWORD WINAPI RtlRunOnceComplete( RTL_RUN_ONCE *once, ULONG flags, void *context
+ 
+ static void *no_debug_info_marker = (void *)(ULONG_PTR)-1;
+ 
++/* below it, and in EntryCount where there is debug info: how many more leaves read the clock, see
++ * crit_section_handover_hack */
++#define CRIT_SECTION_TIMED 16
++
+ static BOOL crit_section_has_debuginfo( const RTL_CRITICAL_SECTION *crit )
+ {
+-    return crit->DebugInfo != NULL && crit->DebugInfo != no_debug_info_marker;
++    return crit->DebugInfo != NULL && (ULONG_PTR)crit->DebugInfo < (ULONG_PTR)-1 - CRIT_SECTION_TIMED;
+ }
+ 
+ static const char *crit_section_get_name( const RTL_CRITICAL_SECTION *crit )
+@@ -162,6 +166,143 @@ static const char *crit_section_get_name( const RTL_CRITICAL_SECTION *crit )
+     return "?";
+ }
+ 
++/* HACK: for a program that still changes what a section guards just after it has left it, set by name in
++ * loader_init(). The next thread to get the section, whichever way it comes to it, waits until the one that left it
++ * has gone on: until that one comes to a section again, or for longer than the few instructions in question take.
++ * A free section keeps who left it last (in OwningThread, marked: thread IDs are multiples of four), and each thread
++ * the section it left last and when: the clock costs more than the rest, so it is read only for the leaves that
++ * follow a change of hands; else the wait counts from the taker's coming. Wine's own sections, those with a
++ * name, are left out.
++ * It is a second set of the functions, which takes the place of ntdll's exports for such a program alone: no other
++ * pays for it. */
++static BOOL crit_section_handover_hack = FALSE;
++
++#define CRIT_SECTION_LEFT     1
++#define CRIT_SECTION_HANDOVER 2000  /* 200 us, in the counter's 100 ns */
++
++struct crit_section_leave
++{
++    void * volatile crit;  /* NULL once the thread has come to a section again */
++    volatile LONG   time;  /* 0 when not known */
++    char            pad[128 - sizeof(void *) - sizeof(LONG)];
++};
++
++static DECLSPEC_ALIGN(128) struct crit_section_leave crit_section_leaves[256];
++static ULONGLONG leave_clock_base;
++static LONGLONG  leave_clock_base_qpc;
++
++static inline struct crit_section_leave *get_crit_section_leave( ULONG tid )
++{
++    return &crit_section_leaves[(tid >> 2) % ARRAY_SIZE(crit_section_leaves)];
++}
++
++/* a clock without a system call, as every leave reads it; its rate is measured */
++static inline ULONGLONG leave_clock(void)
++{
++#if defined(__aarch64__) || defined(__arm64ec__)
++    ULONGLONG ret;
++    __asm__ __volatile__( "mrs %0, cntvct_el0" : "=r" (ret) );
++    return ret;
++#elif defined(__i386__) || defined(__x86_64__)
++    return __rdtsc() >> 6;
++#else
++    return NtGetTickCount();
++#endif
++}
++
++void init_crit_section_handover(void)
++{
++    LARGE_INTEGER now;
++
++    NtQueryPerformanceCounter( &now, NULL );
++    leave_clock_base_qpc = now.QuadPart;
++    leave_clock_base = leave_clock();
++    crit_section_handover_hack = TRUE;
++}
++
++static ULONG get_handover_ticks(void)
++{
++    static ULONG handover_ticks;
++    LARGE_INTEGER now;
++    ULONG ticks = handover_ticks;
++
++    if (ticks) return ticks;
++    NtQueryPerformanceCounter( &now, NULL );
++    now.QuadPart -= leave_clock_base_qpc;
++    if (now.QuadPart <= 0) return 0;
++    ticks = (leave_clock() - leave_clock_base) * CRIT_SECTION_HANDOVER / now.QuadPart;
++    if (now.QuadPart > 1000000) handover_ticks = ticks;
++    return ticks;
++}
++
++/* the calling thread comes to a section: what it did after the last one it left is done */
++static inline void crit_section_go_on(void)
++{
++    struct crit_section_leave *leave = get_crit_section_leave( GetCurrentThreadId() );
++
++    if (leave->crit) WritePointerRelease( &leave->crit, NULL );
++}
++
++/* the clock, if this leave is one to read it for */
++static DECLSPEC_NOINLINE ULONG crit_section_leave_time( RTL_CRITICAL_SECTION *crit )
++{
++    if (crit_section_has_debuginfo( crit ))
++    {
++        if (!crit->DebugInfo->EntryCount) return 0;
++        crit->DebugInfo->EntryCount--;
++    }
++    else
++    {
++        if (!crit->DebugInfo || crit->DebugInfo == no_debug_info_marker) return 0;
++        crit->DebugInfo = (void *)((ULONG_PTR)crit->DebugInfo + 1);
++    }
++    return leave_clock();
++}
++
++/* who left a section, before it is let go */
++static inline HANDLE crit_section_leaving( RTL_CRITICAL_SECTION *crit )
++{
++    struct crit_section_leave *leave;
++    ULONG tid, time = 0;
++
++    if (crit->DebugInfo != no_debug_info_marker)
++    {
++        if (crit_section_has_debuginfo( crit ) && crit->DebugInfo->Spare[0]) return 0;
++        time = crit_section_leave_time( crit );
++    }
++    tid = GetCurrentThreadId();
++    leave = get_crit_section_leave( tid );
++    WriteRelease( &leave->time, time );
++    WritePointerRelease( &leave->crit, crit );
++    return ULongToHandle( tid | CRIT_SECTION_LEFT );
++}
++
++/* with the section got, before its owner is set; not for a thread that was the last to leave it itself */
++static DECLSPEC_NOINLINE void crit_section_await_leaver( RTL_CRITICAL_SECTION *crit )
++{
++    ULONG tid = HandleToULong( crit->OwningThread ), ticks, start, spins = 0;
++    struct crit_section_leave *leave;
++
++    if (!(tid & CRIT_SECTION_LEFT)) return;
++    tid &= ~CRIT_SECTION_LEFT;
++    if (crit_section_has_debuginfo( crit )) crit->DebugInfo->EntryCount = CRIT_SECTION_TIMED;
++    else crit->DebugInfo = (void *)((ULONG_PTR)-1 - CRIT_SECTION_TIMED);
++    leave = get_crit_section_leave( tid );
++    if (ReadPointerAcquire( &leave->crit ) != crit) return;
++    ticks = get_handover_ticks();
++    start = leave_clock();
++    while (ReadPointerAcquire( &leave->crit ) == crit)
++    {
++        ULONG time = ReadAcquire( &leave->time );
++
++        if (!time) time = start;
++        /* the clock may be read a little ahead of the time */
++        if ((ULONG)leave_clock() - time + ticks >= 2 * ticks) break;
++        if (spins++ < 100) YieldProcessor();
++        else NtYieldExecution();  /* the other may need this processor */
++    }
++}
++
+ static inline HANDLE get_semaphore( RTL_CRITICAL_SECTION *crit )
+ {
+     if ((ULONG_PTR)crit->LockSemaphore > 1) return crit->LockSemaphore;
+@@ -343,16 +484,36 @@ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
+ }
+ 
+ 
+-/******************************************************************************
+- *      RtlEnterCriticalSection   (NTDLL.@)
+- */
+-NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
++static FORCEINLINE BOOL try_enter_critical_section( RTL_CRITICAL_SECTION *crit, BOOL handover )
++{
++    BOOL ret = FALSE;
++
++    if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
++    {
++        if (handover && HandleToULong( crit->OwningThread ) != (GetCurrentThreadId() | CRIT_SECTION_LEFT))
++            crit_section_await_leaver( crit );
++        crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
++        crit->RecursionCount = 1;
++        ret = TRUE;
++    }
++    else if (crit->OwningThread == ULongToHandle(GetCurrentThreadId()))
++    {
++        InterlockedIncrement( &crit->LockCount );
++        crit->RecursionCount++;
++        ret = TRUE;
++    }
++    return ret;
++}
++
++static FORCEINLINE NTSTATUS enter_critical_section( RTL_CRITICAL_SECTION *crit, BOOL handover )
+ {
++    if (handover) crit_section_go_on();
++
+     if (crit->SpinCount)
+     {
+         ULONG count;
+ 
+-        if (RtlTryEnterCriticalSection( crit )) return STATUS_SUCCESS;
++        if (try_enter_critical_section( crit, handover )) return STATUS_SUCCESS;
+         for (count = crit->SpinCount; count > 0; count--)
+         {
+             if (crit->LockCount > 0) break;  /* more than one waiter, don't bother spinning */
+@@ -378,31 +539,40 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+         if ((status = RtlpWaitForCriticalSection( crit ))) RtlRaiseStatus( status );
+     }
+ done:
++    if (handover && HandleToULong( crit->OwningThread ) != (GetCurrentThreadId() | CRIT_SECTION_LEFT))
++        crit_section_await_leaver( crit );
+     crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
+     crit->RecursionCount = 1;
+     return STATUS_SUCCESS;
+ }
+ 
+ 
++/******************************************************************************
++ *      RtlEnterCriticalSection   (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
++{
++    return enter_critical_section( crit, FALSE );
++}
++
++NTSTATUS WINAPI crit_section_handover_enter( RTL_CRITICAL_SECTION *crit )
++{
++    return enter_critical_section( crit, TRUE );
++}
++
++
+ /******************************************************************************
+  *      RtlTryEnterCriticalSection   (NTDLL.@)
+  */
+ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+ {
+-    BOOL ret = FALSE;
+-    if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
+-    {
+-        crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
+-        crit->RecursionCount = 1;
+-        ret = TRUE;
+-    }
+-    else if (crit->OwningThread == ULongToHandle(GetCurrentThreadId()))
+-    {
+-        InterlockedIncrement( &crit->LockCount );
+-        crit->RecursionCount++;
+-        ret = TRUE;
+-    }
+-    return ret;
++    return try_enter_critical_section( crit, FALSE );
++}
++
++BOOL WINAPI crit_section_handover_try_enter( RTL_CRITICAL_SECTION *crit )
++{
++    crit_section_go_on();
++    return try_enter_critical_section( crit, TRUE );
+ }
+ 
+ 
+@@ -425,10 +595,7 @@ BOOL WINAPI RtlIsCriticalSectionLockedByThread( RTL_CRITICAL_SECTION *crit )
+ }
+ 
+ 
+-/******************************************************************************
+- *      RtlLeaveCriticalSection   (NTDLL.@)
+- */
+-NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
++static FORCEINLINE NTSTATUS leave_critical_section( RTL_CRITICAL_SECTION *crit, BOOL handover )
+ {
+     if (--crit->RecursionCount)
+     {
+@@ -437,16 +604,32 @@ NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
+     }
+     else
+     {
+-        crit->OwningThread = 0;
++        crit->OwningThread = handover ? crit_section_leaving( crit ) : 0;
+         if (InterlockedDecrement( &crit->LockCount ) >= 0)
+         {
+             /* someone is waiting */
+             RtlpUnWaitCriticalSection( crit );
++            /* its wait counts from here, not from before the wake */
++            if (handover) WriteRelease( &get_crit_section_leave( GetCurrentThreadId() )->time, leave_clock() );
+         }
+     }
+     return STATUS_SUCCESS;
+ }
+ 
++
++/******************************************************************************
++ *      RtlLeaveCriticalSection   (NTDLL.@)
++ */
++NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
++{
++    return leave_critical_section( crit, FALSE );
++}
++
++NTSTATUS WINAPI crit_section_handover_leave( RTL_CRITICAL_SECTION *crit )
++{
++    return leave_critical_section( crit, TRUE );
++}
++
+ /******************************************************************
+  *              RtlRunOnceExecuteOnce (NTDLL.@)
+  */
+@@ -766,9 +949,11 @@ NTSTATUS WINAPI RtlSleepConditionVariableCS( RTL_CONDITION_VARIABLE *variable, R
+     int value = *(int *)&variable->Ptr;
+     NTSTATUS status;
+ 
+-    RtlLeaveCriticalSection( crit );
++    if (crit_section_handover_hack) crit_section_handover_leave( crit );
++    else RtlLeaveCriticalSection( crit );
+     status = RtlWaitOnAddress( &variable->Ptr, &value, sizeof(value), timeout );
+-    RtlEnterCriticalSection( crit );
++    if (crit_section_handover_hack) crit_section_handover_enter( crit );
++    else RtlEnterCriticalSection( crit );
+     return status;
+ }
+ 
