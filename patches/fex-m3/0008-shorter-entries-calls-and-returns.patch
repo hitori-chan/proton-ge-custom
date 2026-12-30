@@ -760,10 +760,10 @@ index 4b79cf35c..5cf01d1cb 100644
                  ],
          "DestSize": "Size",
 diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
-index 01e5bb22e..b26cd05ce 100644
+index 32c2874ae..30d5a6ed1 100644
 --- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
 +++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
-@@ -2045,10 +2045,13 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+@@ -2036,10 +2036,13 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
      return std::nullopt;
    }
  
@@ -801,10 +801,10 @@ index 7e1d30770..cd96126fc 100644
    ///< State reconstruction helpers
    ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
-index 94bdd378b..5fa7e0d75 100644
+index 54ea92ed9..74e6d575d 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
-@@ -117,8 +117,9 @@ bool SyscallHandler::HandleSegfault(FEXCore::Core::InternalThreadState* Thread,
+@@ -117,8 +117,9 @@ bool SyscallHandler::HandleSegfault(FEX::HLE::ThreadStateObject* ThreadObject, i
      FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
  
      auto CTX = Thread->CTX;

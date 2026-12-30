@@ -196,10 +196,10 @@ index 318e4d465..85e0028da 100644
    static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
  
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index 47490404f..3c504911d 100644
+index 9e58d97b2..689fb7b86 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -133,7 +133,17 @@ void Dispatcher::EmitDispatcher() {
+@@ -129,7 +129,17 @@ void Dispatcher::EmitDispatcher() {
    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, REG_CALLRET_SP);
    // EC_CALL_CHECKER_PC_REG is REG_PF which isn't touched by any of the above
    sub(ARMEmitter::Size::i64Bit, TMP1, EC_CALL_CHECKER_PC_REG, TMP1);

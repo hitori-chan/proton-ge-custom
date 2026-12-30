@@ -157,10 +157,10 @@ index 02d22e149..a0d6bc9ca 100644
    // Returning REG_INVALID if there was no mapping.
    FEXCore::X86State::X86Reg GetX86RegRelationToARMReg(ARMEmitter::Register Reg);
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-index c61b4a651..47490404f 100644
+index c50863472..9e58d97b2 100644
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -122,7 +122,11 @@ void Dispatcher::EmitDispatcher() {
+@@ -118,7 +118,11 @@ void Dispatcher::EmitDispatcher() {
  
    ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
  

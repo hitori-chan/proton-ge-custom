@@ -1,5 +1,7 @@
+CMake no preserve_all on MinGW
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 89765883..0883e371 100644
+index 138d7ffa6..c4cc04aac 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -255,16 +255,14 @@ check_cxx_source_compiles(

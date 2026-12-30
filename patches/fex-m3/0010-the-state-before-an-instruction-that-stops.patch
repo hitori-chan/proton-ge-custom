@@ -529,10 +529,10 @@ index cd96126fc..f97bfcdc5 100644
    FEX_DEFAULT_VISIBILITY virtual void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) = 0;
  
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
-index b610cac68..cc5fc61d5 100644
+index 0d3ef52ba..05c74048e 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/GdbServer.cpp
-@@ -305,7 +305,7 @@ GdbServer::GDBContextDefinition GdbServer::GenerateContextDefinition(const FEX::
+@@ -306,7 +306,7 @@ GdbServer::GDBContextDefinition GdbServer::GenerateContextDefinition(const FEX::
    // Encode the GDB context definition
    memcpy(&GDB.gregs[0], &state.gregs[0], sizeof(GDB.gregs));
    GDB.rip = ThreadObject->Thread->CurrentFrame->State.rip;
@@ -542,10 +542,10 @@ index b610cac68..cc5fc61d5 100644
    for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_MMS; ++i) {
      memcpy(&GDB.mm[i], &state.mm[i], sizeof(GDB.mm[i]));
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
-index 3f90b7a0b..4f1602639 100644
+index 5a54da6a9..ca1234d30 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
-@@ -150,7 +150,8 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
+@@ -154,7 +154,8 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
    }
  
    uint32_t EFlags =
@@ -555,7 +555,7 @@ index 3f90b7a0b..4f1602639 100644
    CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
  #endif
  }
-@@ -395,7 +396,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+@@ -394,7 +395,7 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
    siginfo_t* HostSigInfo = reinterpret_cast<siginfo_t*>(info);
  
    ContextBackup->OriginalRIP = Thread->CurrentFrame->State.rip;
