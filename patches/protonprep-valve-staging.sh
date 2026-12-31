@@ -1324,6 +1324,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u: wait for discarded frames on the presenting queue only"
     apply_patch "../patches/wine-hotfixes/pending/win32u-wait-for-discarded-frames-on-the-presenting-queue-only.patch"
 
+    # https://github.com/GloriousEggroll/proton-ge-custom/issues/1198
+    echo "WINE: -PENDING- winewayland: open new windows on the requested monitor on GNOME"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-open-new-windows-on-the-requested-monitor.patch"
+
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
     # thread's host side took, a spin that yields sleeping, Wine as a 4K process on a kernel with per-process page sizes,
     # an ARM64EC library's imports called without a check of each call (the proton script turns it on), and memmove with
