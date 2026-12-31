@@ -1328,6 +1328,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: open new windows on the requested monitor on GNOME"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-open-new-windows-on-the-requested-monitor.patch"
 
+    # https://github.com/GloriousEggroll/proton-ge-custom/issues/1194
+    echo "WINE: -PENDING- server: keep the period of manual-reset timers"
+    apply_patch "../patches/wine-hotfixes/pending/server-keep-the-period-of-manual-reset-timers.patch"
+
     # aarch64 hosts with 16K pages (FEX, ARM64EC and WoW64): a wild pointer in RtlIsEcCode, an alert a WoW64
     # thread's host side took, a spin that yields sleeping, Wine as a 4K process on a kernel with per-process page sizes,
     # an ARM64EC library's imports called without a check of each call (the proton script turns it on), and memmove with
