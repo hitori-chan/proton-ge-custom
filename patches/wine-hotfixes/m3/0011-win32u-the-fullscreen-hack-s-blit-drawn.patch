@@ -9,8 +9,10 @@ It samples at each pixel's centre: the old shader was half a source pixel off an
 from a queue without graphics submits the blit on a graphics queue; once a swapchain may do that, each use of that queue
 takes the device's lock for it: the application's submits, sparse binds and waits for idle, and the blit. A use of another
 queue takes none, for a submit or a present may stand in the driver until another thread has submitted, elsewhere, what it
-waits for. The picture of a hidden window is not drawn. The game's own images carry the list of their view formats, without
-which a mutable image is not compressed either.
+waits for. The picture of a hidden window is not drawn, and the wait for a frame that is given back (GE's fence on the
+queue that presents, which takes the present's waits ahead of the host's present) submits under that queue's lock like
+the rest. The game's own images carry the list of their view formats, without which a mutable image is not compressed
+either.
 
 A limit: the drawn blit goes behind what the application has on its graphics queue. If that is a wait for a timeline value
 not yet submitted, the present from the other queue waits for it too, in the driver and under the application's own lock for
@@ -764,7 +766,41 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      if (stages != stack_stages) free( stages );
      return res;
  }
-@@ -6962,6 +7519,13 @@
+@@ -6689,14 +7246,10 @@
+ static VkResult discarded_present_wait( struct vulkan_device *device, struct vulkan_queue *queue,
+                                         const VkSemaphore *semaphores, uint32_t count )
+ {
+-    PFN_vkWaitForFences p_vkWaitForFences = (void *)p_vkGetDeviceProcAddr( device->host.device, "vkWaitForFences" );
+-    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
+     VkPipelineStageFlags stack_stages[16], *stages = stack_stages;
+-    VkFence fence;
+     VkResult res;
+ 
+-    if (!p_vkWaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
+     if (count > ARRAY_SIZE(stack_stages) && !(stages = malloc( count * sizeof(*stages) )))
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+     for (uint32_t i = 0; i < count; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+@@ -6704,14 +7257,10 @@
+     submit.pWaitSemaphores = semaphores;
+     submit.pWaitDstStageMask = stages;
+ 
+-    if (!(res = device->p_vkCreateFence( device->host.device, &fence_info, NULL, &fence )))
+-    {
+-        pthread_mutex_lock( &producer_device_lock );
+-        res = device->p_vkQueueSubmit( queue->host.queue, 1, &submit, fence );
+-        pthread_mutex_unlock( &producer_device_lock );
+-        if (!res) res = p_vkWaitForFences( device->host.device, 1, &fence, VK_TRUE, UINT64_MAX );
+-        device->p_vkDestroyFence( device->host.device, fence, NULL );
+-    }
++    /* By lock_queue(), as every other use of the queue that presents: a scaled picture of another present may be drawn
++     * on it meanwhile, and this submit may stand in the driver until another thread has submitted, to another queue,
++     * what the present waits for. */
++    res = submit_and_wait( device, queue->host.queue, &submit );
+ 
+     if (stages != stack_stages) free( stages );
+     return res;
+@@ -6997,6 +7546,13 @@
      return VK_SUCCESS;
  }
  
@@ -778,7 +814,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
  #define win32u_vk_find_struct(s, t) win32u_vk_find_struct_((void *)s, VK_STRUCTURE_TYPE_##t)
  static void *win32u_vk_find_struct_(void *s, VkStructureType t)
-@@ -7011,7 +7575,7 @@
+@@ -7046,7 +7602,7 @@
  {
      VkPresentInfoKHR present_info_data = *client_present_info;
      VkPresentInfoKHR *present_info = &present_info_data;
@@ -787,7 +823,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      struct vulkan_device *device = queue->device;
      VkResult res = VK_ERROR_OUT_OF_HOST_MEMORY;
      const VkSwapchainKHR *client_swapchains;
-@@ -7034,6 +7598,7 @@
+@@ -7070,6 +7626,7 @@
      VkCommandBuffer *blit_cmds;
      struct mempool pool = {0};
      uint32_t blit_count = 0;
@@ -795,7 +831,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      VkSemaphore blit_sema;
  
      TRACE( "queue %p, present_info %p\n", queue, present_info );
-@@ -7049,31 +7614,36 @@
+@@ -7085,31 +7642,36 @@
      memset( throttled, 0, present_info->swapchainCount * sizeof(*throttled) );
      present_mode_info = find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR );
  
@@ -842,7 +878,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      }
  
      if (present_info->waitSemaphoreCount &&
-@@ -7159,6 +7729,14 @@
+@@ -7195,6 +7757,14 @@
          swapchains[host_count] = swapchain->obj.host.swapchain;
          host_indices[host_count] = i;
          host_count++;
@@ -857,7 +893,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      }
  
      client_swapchains = present_info->pSwapchains;
-@@ -7199,9 +7777,9 @@
+@@ -7235,9 +7805,9 @@
          }
  
          /* Serialize with every other host-queue op (external sync). */
@@ -870,7 +906,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
          present_info->waitSemaphoreCount = 1;
          present_info->pWaitSemaphores = &blit_sema;
-@@ -7242,9 +7820,9 @@
+@@ -7287,9 +7857,9 @@
              host_info.pImageIndices = image_indices;
  
              if (host_resumes) device_restart_frame_pacing( device );
@@ -882,23 +918,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
  host_present_done:
              if (image_indices != image_indices_buffer) free( image_indices );
-@@ -7285,12 +7863,9 @@
-     {
-         VkResult hidden_res = res < VK_SUCCESS ? res : VK_SUCCESS;
- 
--        if (hidden_res == VK_SUCCESS)
--        {
--            pthread_mutex_lock( &producer_device_lock );
--            hidden_res = device->p_vkDeviceWaitIdle( device->host.device );
--            pthread_mutex_unlock( &producer_device_lock );
--        }
-+        /* Whatever draws the images is ahead of this on the queue that presents, or waited for there. The device's other
-+         * queues are not ours to wait for: the application may be submitting to them. */
-+        if (hidden_res == VK_SUCCESS) hidden_res = submit_and_wait( device, queue->host.queue, NULL );
- 
-         for (uint32_t k = 0; k < hidden_count; k++)
-         {
-@@ -7310,12 +7885,12 @@
+@@ -7346,12 +7916,12 @@
  
              if (image_res == VK_SUCCESS)
              {
@@ -913,7 +933,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
              }
  
              if (present_info->pResults) present_info->pResults[i] = image_res;
-@@ -7343,9 +7918,9 @@
+@@ -7379,9 +7949,9 @@
          /* Managed swapchains have no host present to signal this fence. */
          if (present_fence_info && i < present_fence_info->swapchainCount && present_fence_info->pFences[i])
          {
@@ -925,7 +945,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
          }
  
          if (present_info->pResults) present_info->pResults[i] = managed_res;
-@@ -7541,6 +8116,7 @@
+@@ -7577,6 +8147,7 @@
      VkResult res = VK_ERROR_OUT_OF_HOST_MEMORY;
      VkTimelineSemaphoreSubmitInfo *timelines;
      struct mempool pool = {0};
@@ -933,7 +953,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
      TRACE( "queue %p, count %u, submits %p, fence %p\n", queue, count, submits, fence );
  
-@@ -7719,14 +8295,9 @@
+@@ -7755,14 +8326,9 @@
          }
      }
  
@@ -951,7 +971,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
  failed:
      mem_free( &pool );
-@@ -7738,6 +8309,7 @@
+@@ -7774,6 +8340,7 @@
      struct vulkan_fence *fence = client_fence ? vulkan_fence_from_handle( client_fence ) : NULL;
      struct vulkan_device *device = queue->device;
      struct mempool pool = {0};
@@ -959,7 +979,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
      VkResult res;
  
      for (uint32_t i = 0; i < count; i++)
-@@ -7798,14 +8370,9 @@
+@@ -7834,14 +8401,9 @@
          }
      }
  
@@ -977,7 +997,7 @@ Grim Dawn at 2560x1600 on the 3024x1890 panel, two runs each: 115-117 -> 120.0 f
  
  failed:
      mem_free( &pool );
-@@ -8766,6 +9333,8 @@
+@@ -8802,6 +9364,8 @@
  
      LOAD_FUNCPTR( vkGetDeviceProcAddr );
      LOAD_FUNCPTR( vkGetInstanceProcAddr );

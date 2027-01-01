@@ -13,7 +13,7 @@ fullscreen, or the compositor suspends it.
 ---
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
-@@ -4293,6 +4293,41 @@ static BOOL wayland_surface_attach_opaque_carrier(struct wayland_surface *surfac
+@@ -4318,6 +4318,41 @@
      return wayland_surface_attach_carrier(surface, TRUE, TRUE);
  }
  
@@ -55,7 +55,7 @@ fullscreen, or the compositor suspends it.
  static BOOL wayland_surface_replace_direct_dmabuf_with_transparent_shm(struct wayland_surface *surface)
  {
      struct wayland_hwnd_dmabuf_surface *direct = surface->direct_dmabuf_surface;
-@@ -4868,6 +4903,8 @@ void wayland_surface_update_hwnd_dmabufs(struct wayland_surface *surface)
+@@ -4893,6 +4928,8 @@
          else if (wayland_surface_has_hwnd_dmabuf_content(surface))
              wayland_surface_attach_transparent_carrier(surface);
      }
@@ -64,7 +64,7 @@ fullscreen, or the compositor suspends it.
  
      /* Commit and arm the next vsync only when something changed. An idle window costs nothing. */
      /* Commit the parent to apply subsurface stacking. No frame callback: import is
-@@ -6550,11 +6587,12 @@ static void wayland_surface_update_owner_stacking(struct wayland_win_data *tople
+@@ -6575,11 +6612,12 @@
            debugstr_client_surface(&owner->client), stack_above_parent ? "above" : "below");
      wayland_client_surface_stack(surface, owner, stack_above_parent);
      if (!stack_above_parent) wayland_surface_request_client_restack(toplevel_data);
@@ -78,7 +78,7 @@ fullscreen, or the compositor suspends it.
      wl_surface_commit(surface->wl_surface);
  }
  
-@@ -6571,12 +6609,21 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+@@ -6596,12 +6634,21 @@
      HWND hwnd = client->client.hwnd;
      RECT client_rect, dst;
      struct wayland_child_visibility_info visibility;
@@ -101,7 +101,7 @@ fullscreen, or the compositor suspends it.
          wayland_client_surface_cancel_frame_callback(client);
  
          if (client->wl_subsurface)
-@@ -6715,15 +6762,19 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+@@ -6740,15 +6787,19 @@
  
      /* Subsurface position and stacking are double-buffered on the parent.
       * Avoid a no-op parent commit after every client present. */
@@ -129,7 +129,7 @@ fullscreen, or the compositor suspends it.
              wayland_surface_attach_transparent_carrier(surface);
 --- a/dlls/winewayland.drv/waylanddrv.h
 +++ b/dlls/winewayland.drv/waylanddrv.h
-@@ -708,6 +708,7 @@ BOOL wayland_surface_client_is_unmaskable(struct wayland_surface *surface);
+@@ -708,6 +708,7 @@
  void wayland_surface_sync_window_regions(struct wayland_surface *surface,
                                           struct window_surface *window_surface);
  BOOL wayland_surface_attach_transparent_carrier(struct wayland_surface *surface);
@@ -139,7 +139,7 @@ fullscreen, or the compositor suspends it.
  void wayland_surface_reannounce_hwnd_dmabuf_consumers(struct wayland_surface *surface);
 --- a/dlls/winewayland.drv/window.c
 +++ b/dlls/winewayland.drv/window.c
-@@ -2917,7 +2917,17 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+@@ -2917,7 +2917,17 @@
                  wayland_surface_sync_alpha(wayland_surface);
              }
  

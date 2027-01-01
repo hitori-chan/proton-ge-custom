@@ -57,7 +57,7 @@ vulkan_init_in_progress still covers the load, so a Vulkan program gets no overl
  #include "ntuser_private.h"
  #include "wine/hwnd_dmabuf.h"
  
-@@ -9405,6 +9406,9 @@
+@@ -9436,6 +9437,9 @@
      }
  
      InterlockedIncrement( &vulkan_init_active );
