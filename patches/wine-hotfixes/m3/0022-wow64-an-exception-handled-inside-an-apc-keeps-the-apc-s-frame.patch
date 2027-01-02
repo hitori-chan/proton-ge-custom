@@ -1,0 +1,75 @@
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -193,6 +193,32 @@
+ 
+ 
+ /**********************************************************************
++ *           left_by_context
++ *
++ * Whether a context leaves the part of the 32-bit stack where an APC runs, so that the APC never ends.
++ */
++static BOOL left_by_context( const struct user_apc_frame *frame, const void *wow_context )
++{
++    const TEB32 *teb32 = NtCurrentTeb32();
++    ULONG pos = PtrToUlong( frame->wow_context ), sp;
++
++    if (pos < teb32->Tib.StackLimit || pos >= teb32->Tib.StackBase) return FALSE;  /* another fiber's */
++    switch (current_machine)
++    {
++    case IMAGE_FILE_MACHINE_I386:
++        sp = ((const I386_CONTEXT *)wow_context)->Esp;
++        break;
++    case IMAGE_FILE_MACHINE_ARMNT:
++        sp = ((const ARM_CONTEXT *)wow_context)->Sp;
++        break;
++    default:
++        return FALSE;
++    }
++    return sp > pos && sp <= teb32->Tib.StackBase;
++}
++
++
++/**********************************************************************
+  *           call_user_exception_dispatcher
+  */
+ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECORD32 *rec, void *ctx32_ptr,
+@@ -515,14 +541,20 @@
+     KCONTINUE_ARGUMENT *cont_args = get_ptr( &args );
+ 
+     NTSTATUS status = get_context_return_value( context );
+-    struct user_apc_frame *frame = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
++    struct user_apc_frame *list = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST], *frame = list;
+     BOOL alertable;
+ 
+     pBTCpuSetContext( GetCurrentThread(), GetCurrentProcess(), NULL, context );
+ 
+     while (frame && frame->wow_context != context) frame = frame->prev_frame;
+-    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame ? frame->prev_frame : NULL;
+-    if (frame) NtContinueEx( frame->context, cont_args );
++    if (frame)
++    {
++        NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = frame->prev_frame;
++        NtContinueEx( frame->context, cont_args );
++    }
++    /* not an APC's end: an exception handled inside one goes on in it, and its end needs the frame */
++    while (list && left_by_context( list, context )) list = list->prev_frame;
++    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = list;
+ 
+     if ((UINT_PTR)cont_args > 0xff)
+         alertable = cont_args->ContinueFlags & KCONTINUE_FLAG_TEST_ALERT;
+@@ -1241,6 +1273,7 @@
+     TEB32 *teb32 = NtCurrentTeb32();
+     ULONG teb_frame = teb32->Tib.ExceptionList;
+     struct user_callback_frame frame;
++    void *apc_list = NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST];
+     USHORT flags = cpu->Flags;
+ 
+     frame.prev_frame = NtCurrentTeb()->TlsSlots[WOW64_TLS_USERCALLBACKDATA];
+@@ -1322,6 +1355,7 @@
+     teb32->Tib.ExceptionList = teb_frame;
+     NtCurrentTeb()->TlsSlots[WOW64_TLS_USERCALLBACKDATA] = frame.prev_frame;
+     NtCurrentTeb()->TlsSlots[WOW64_TLS_TEMPLIST] = frame.temp_list;
++    NtCurrentTeb()->TlsSlots[WOW64_TLS_APCLIST] = apc_list;  /* without an APC that the callback left unfinished */
+     cpu->Flags = flags;
+     return frame.status;
+ }
