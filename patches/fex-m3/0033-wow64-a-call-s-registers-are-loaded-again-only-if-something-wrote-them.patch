@@ -1,0 +1,181 @@
+WOW64: a call's registers are loaded again only if something wrote them
+
+A system or Unix call of a 32-bit thread stores the whole state into the
+thread's context, which a callback, another thread or a debugger may read and
+write, and loaded all of it back: in Grim Dawn (r279, 104 fps) the two are
+0.13 of the 0.16 cores that libwow64fex.dll takes, half of it the load.
+
+The load is left out when the state is still what was stored: this thread ran
+no guest code in the call (a count of its entries and calls), nobody wrote the
+context, its segments' bases are the ones a load sets and TF is clear. That
+nobody wrote it is known only from a Wine that marks every write; any other
+loads as before.
+
+NtClose() of the process's pseudo handle, a system call that does nothing
+else: 66.7-69.0 ns before, 51.6-52.7 now (7878, five runs of ten rounds).
+
+ctxcall32.exe, on the Mac and in the emulator: 300,000 calls keep every
+register; 3,000 by SetThreadContext() on the thread itself, 300 of each part
+(integer, x87, the vectors' halves, debug, segments, control) and 3,000 at any
+moment of a call by another thread are all seen after it. With a Wine that
+forgets one mark, 299 of 300 are lost.
+
+
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index e67bbd10b..0410f698c 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -106,6 +106,10 @@ struct TLS {
+   CHPE_V2_CPU_AREA_INFO*& CpuArea() const {
+     return reinterpret_cast<__TEB*>(TEB)->ChpeV2CpuAreaInfo;
+   }
++
++  WOW64_CPURESERVED* CpuReserved() const {
++    return reinterpret_cast<WOW64_CPURESERVED*>(TEB->TlsSlots[WOW64_TLS_CPURESERVED]);
++  }
+ };
+ 
+ WOW64_CONTEXT* GetWow64Context() {
+@@ -120,6 +124,8 @@ struct FrontendThreadData {
+   bool InLockedRWXRead {};
+   FEX::Windows::InvalidationTracker::RetriedFault LastRetry {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
++  // Counts this thread's entries into the JIT and its calls out of it: unchanged over a call, no guest code ran in it.
++  uint64_t Crossings {};
+ 
+   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {
+@@ -210,6 +216,8 @@ enum class NeedStateSave {
+ void LockJITContext(Context::NeedStateSave NeedSave = Context::NeedStateSave::True) {
+   TLS TLS = GetTLS();
+   TLS.CpuArea()->InSimulation = -1;
++  // From here on a signal that suspends the thread leaves the context alone.
++  std::atomic_signal_fence(std::memory_order_seq_cst);
+   if (NeedSave == Context::NeedStateSave::True) {
+     LoadStateFromWowContext(TLS.ThreadState());
+   }
+@@ -227,10 +235,32 @@ void UnlockJITContext() {
+   }
+ }
+ 
++// Whether the state is still what StoreWowContextFromState() read before a call that returned, so that loading it again changes nothing.
++// `Crossing` is the thread's count at the call. Called with the JIT context locked.
++bool StateIsCurrent(FEXCore::Core::InternalThreadState* Thread, uint64_t Crossing) {
++  const auto TLS = GetTLS();
++  const auto Flags = TLS.CpuReserved()->Flags;
++  if (!(Flags & WOW64_CPURESERVED_FLAG_WRITES_MARKED) || (Flags & WOW64_CPURESERVED_FLAG_RESET_STATE)) {
++    return false;
++  }
++
++  // A callback or an APC ran guest code.
++  if (GetFrontendThreadData(Thread)->Crossings != Crossing) {
++    return false;
++  }
++
++  // What the load sets by itself: the segments' bases, and TF without its internal bits.
++  const auto& State = Thread->CurrentFrame->State;
++  return State.fs_cached == GetWowTEB(TLS.TEB) && !(State.es_cached | State.cs_cached | State.ss_cached | State.ds_cached) &&
++         !State.flags[FEXCore::X86State::RFLAG_TF_RAW_LOC];
++}
++
+ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
+   auto& State = Thread->CurrentFrame->State;
+   WOW64_CONTEXT* Context = GetWow64Context();
+ 
++  GetTLS().CpuReserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
++
+   // General register state
+ 
+   State.gregs[FEXCore::X86State::REG_RAX] = Context->Eax;
+@@ -557,6 +587,21 @@ class WowSyscallHandler : public FEXCore::HLE::SyscallHandler, public FEXCore::A
+ public:
+   WowSyscallHandler() = default;
+ 
++  // Leaves the JIT for `Func` and enters it again. The context is whole in between: a callback on this thread, another thread or a debugger may
++  // read and write it.
++  template<typename F>
++  static uint32_t CallHost(FEXCore::Core::InternalThreadState* Thread, F&& Func) {
++    const uint64_t Crossing = ++GetFrontendThreadData(Thread)->Crossings;
++    Context::FlushThreadStateContext();
++    Context::UnlockJITContext();
++    const auto Result = static_cast<uint32_t>(Func());
++    Context::LockJITContext(Context::NeedStateSave::False);
++    if (!Context::StateIsCurrent(Thread, Crossing)) {
++      Context::LoadStateFromWowContext(Thread);
++    }
++    return Result;
++  }
++
+   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
+     const uint32_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
+     uint32_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
+@@ -572,10 +617,7 @@ public:
+       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
+       Frame->State.rip = ReturnRIP;
+ 
+-      Context::FlushThreadStateContext();
+-      Context::UnlockJITContext();
+-      ReturnRAX = static_cast<uint32_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+-      Context::LockJITContext();
++      ReturnRAX = CallHost(Frame->Thread, [&] { return WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)); });
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     } else if (Frame->State.rip == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(BridgeInstrs::Syscall))) {
+       const uint32_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
+@@ -583,11 +625,10 @@ public:
+       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
+       Frame->State.rip = ReturnRIP;
+ 
+-      Context::FlushThreadStateContext();
+-      Context::UnlockJITContext();
+-      Wow64ProcessPendingCrossProcessItems();
+-      ReturnRAX = static_cast<uint32_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+-      Context::LockJITContext();
++      ReturnRAX = CallHost(Frame->Thread, [&] {
++        Wow64ProcessPendingCrossProcessItems();
++        return Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4));
++      });
+       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
+     }
+   }
+@@ -904,6 +945,7 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
+   const auto TLS = GetTLS();
+   TLS.EntryContext() = entry_context;
+   TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
++  ++GetFrontendThreadData(TLS.ThreadState())->Crossings;
+ 
+   Context::LockJITContext();
+   CTX->ExecuteThread(TLS.ThreadState());
+diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl.h
+index 2534ee481..4b9d5c1ff 100644
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -25,11 +25,17 @@ extern "C" {
+ #define NtCurrentProcess() ((HANDLE) ~(ULONG_PTR)0)
+ #define NtCurrentThread() ((HANDLE) ~(ULONG_PTR)1)
+ 
++#define WOW64_TLS_CPURESERVED 1
+ #define WOW64_TLS_WOW64INFO 10
+ #define WOW64_TLS_MAX_NUMBER 19
+ 
+ #define WOW64_CPUFLAGS_SOFTWARE 0x02
+ 
++// WOW64_CPURESERVED's Flags: the context behind it was written, from outside the emulator.
++#define WOW64_CPURESERVED_FLAG_RESET_STATE 0x0001
++// Set by a Wine whose Unix side sets RESET_STATE at every write of the context, not only at one of its control registers.
++#define WOW64_CPURESERVED_FLAG_WRITES_MARKED 0x4000
++
+ #define STATUS_EMULATION_SYSCALL ((NTSTATUS)0x40000039)
+ 
+ typedef struct _CHPE_V2_CPU_AREA_INFO {
+@@ -368,6 +374,11 @@ typedef struct __TEB {                          /* win32/win64 */
+   GUID EffectiveContainerId;      /* ff0/1828 */
+ } __TEB, *__PTEB;
+ 
++typedef struct _WOW64_CPURESERVED {
++  USHORT Flags;
++  USHORT Machine;
++} WOW64_CPURESERVED;
++
+ typedef struct _WOW64INFO {
+   ULONG NativeSystemPageSize;
+   ULONG CpuFlags;

@@ -1,0 +1,113 @@
+WOW64: the context stored by block copies, its address kept
+
+The eight vector registers and their upper halves went one at a time, the
+frame's address loaded again for each, and ntdll was asked for the context's
+address at every store and load, which does not change in a thread's life.
+
+The same call: 47.9-48.6 ns, from 51.6-52.7.
+
+With the commit before it, in Grim Dawn at its maximum, 3024x1890, two cycles
+against the same sources without them (7879): 104.00 (103.67-104.32) ->
+105.16 fps (105.06-105.26), 65.92 -> 65.80 W, 0.6339 -> 0.6257 J a frame; the
+process 1.751 -> 1.703 cores.
+
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index c38d329c7..9377e3ef6 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -281,6 +281,15 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
+   return EFLAGS;
+ }
+ 
++// Copies 8 or 16 registers that lie one behind the other, by loads and stores of known size.
++static void CopyVectorRegisters(void* Dest, const void* Src, size_t Count) {
++  constexpr size_t Half = 8 * sizeof(__uint128_t);
++  memcpy(Dest, Src, Half);
++  if (Count > 8) {
++    memcpy(static_cast<char*>(Dest) + Half, static_cast<const char*>(Src) + Half, Half);
++  }
++}
++
+ void ContextImpl::ReconstructXMMRegisters(const FEXCore::Core::InternalThreadState* Thread, __uint128_t* XMM_Low, __uint128_t* YMM_High) {
+   const size_t MaximumRegisters = Config.Is64BitMode ? FEXCore::Core::CPUState::NUM_XMMS : 8;
+ 
+@@ -295,14 +304,12 @@ void ContextImpl::ReconstructXMMRegisters(const FEXCore::Core::InternalThreadSta
+       }
+     } else {
+       ///< Matches what FEX wants with non-converged registers
+-      for (size_t i = 0; i < MaximumRegisters; ++i) {
+-        memcpy(&XMM_Low[i], &Thread->CurrentFrame->State.xmm.sse.data[i][0], sizeof(__uint128_t));
+-        memcpy(&YMM_High[i], &Thread->CurrentFrame->State.avx_high[i][0], sizeof(__uint128_t));
+-      }
++      CopyVectorRegisters(XMM_Low, Thread->CurrentFrame->State.xmm.sse.data, MaximumRegisters);
++      CopyVectorRegisters(YMM_High, Thread->CurrentFrame->State.avx_high, MaximumRegisters);
+     }
+   } else {
+     // Only support SSE, no AVX here, even if requested.
+-    memcpy(XMM_Low, Thread->CurrentFrame->State.xmm.sse.data, MaximumRegisters * sizeof(__uint128_t));
++    CopyVectorRegisters(XMM_Low, Thread->CurrentFrame->State.xmm.sse.data, MaximumRegisters);
+   }
+ }
+ 
+@@ -319,14 +326,12 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
+       }
+     } else {
+       ///< Matches what FEX wants with non-converged registers
+-      for (size_t i = 0; i < MaximumRegisters; ++i) {
+-        memcpy(&Thread->CurrentFrame->State.xmm.sse.data[i][0], &XMM_Low[i], sizeof(__uint128_t));
+-        memcpy(&Thread->CurrentFrame->State.avx_high[i][0], &YMM_High[i], sizeof(__uint128_t));
+-      }
++      CopyVectorRegisters(Thread->CurrentFrame->State.xmm.sse.data, XMM_Low, MaximumRegisters);
++      CopyVectorRegisters(Thread->CurrentFrame->State.avx_high, YMM_High, MaximumRegisters);
+     }
+   } else {
+     // Only support SSE, no AVX here, even if requested.
+-    memcpy(Thread->CurrentFrame->State.xmm.sse.data, XMM_Low, MaximumRegisters * sizeof(__uint128_t));
++    CopyVectorRegisters(Thread->CurrentFrame->State.xmm.sse.data, XMM_Low, MaximumRegisters);
+   }
+ }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 0410f698c..b33286f6a 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -112,24 +112,21 @@ struct TLS {
+   }
+ };
+ 
+-WOW64_CONTEXT* GetWow64Context() {
+-  WOW64_CONTEXT* WowContext;
+-  RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
+-  return WowContext;
+-}
+-
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   EXCEPTION_RECORD TmpRecord {};
+   bool InLockedRWXRead {};
+   FEX::Windows::InvalidationTracker::RetriedFault LastRetry {};
+   CHPE_V2_CPU_AREA_INFO CpuArea {};
++  // The thread's 32-bit context, which stays where it is for the thread's life.
++  WOW64_CONTEXT* WowContext {};
+   // Counts this thread's entries into the JIT and its calls out of it: unchanged over a call, no guest code ran in it.
+   uint64_t Crossings {};
+ 
+   FrontendThreadData(const TLS& TLS, FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {
+     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->InterruptFaultPage.InternalData.SuspendDoorbell);
++    RtlWow64GetCurrentCpuArea(nullptr, reinterpret_cast<void**>(&WowContext), nullptr);
+     TLS.CpuArea() = &CpuArea;
+   }
+ };
+@@ -173,6 +170,10 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
+   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+ }
+ 
++WOW64_CONTEXT* GetWow64Context() {
++  return GetFrontendThreadData(GetTLS().ThreadState())->WowContext;
++}
++
+ uint64_t GetWowTEB(void* TEB) {
+   static constexpr size_t WowTEBOffsetMemberOffset {0x180c};
+   return static_cast<uint64_t>(
