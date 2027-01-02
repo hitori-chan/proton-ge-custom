@@ -1,0 +1,68 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -1389,6 +1389,57 @@
+     return d3d12_device_query_interface(fence->device, iid, device);
+ }
+ 
++/* A thread that only polls a fence waits for it, and keeps a CPU busy at its top clock until the GPU is done: FSR's
++ * frame generation does, in its interpolation thread. After 200 us of polls that all found the same value, sixteen of
++ * them in less than 8 us each time, the thread waits for the fence's next signal instead, for 1 ms at most, and again
++ * after each 50 us more of them. 200 us is some 2,900 bare polls: a list whose every item asks the fence is done before.
++ * A thread that works for half a us or longer between its polls never waits, nor does one whose device is lost. The
++ * clock is read at every sixteenth poll alone: it costs more than the rest of one. */
++static void d3d12_fence_wait_in_poll_locked(struct d3d12_fence *fence)
++{
++#ifdef _WIN32
++    static VKD3D_THREAD_LOCAL struct
++    {
++        const struct d3d12_fence *fence;
++        uint64_t value;
++        uint64_t last_ns;
++        uint64_t wait_ns;
++        unsigned int polls;
++    } run;
++    uint64_t now;
++
++    if (run.fence != fence || run.value != fence->virtual_value)
++    {
++        run.fence = fence;
++        run.value = fence->virtual_value;
++        run.last_ns = 0;
++        run.polls = 0;
++        return;
++    }
++
++    if (++run.polls % 16)
++        return;
++
++    now = vkd3d_get_current_time_ns();
++    if (now - run.last_ns >= 16 * 500)
++    {
++        run.wait_ns = now + 200000;
++    }
++    else if (now >= run.wait_ns && !d3d12_device_removed_unblocks_fences(fence->device))
++    {
++        DWORD error = GetLastError();
++
++        SleepConditionVariableSRW(&fence->cond.cond, &fence->mutex.lock, 1, 0);
++        SetLastError(error);
++        now = vkd3d_get_current_time_ns();
++        run.wait_ns = now + 50000;
++    }
++    run.last_ns = now;
++#else
++    (void)fence;
++#endif
++}
++
+ static UINT64 STDMETHODCALLTYPE d3d12_fence_GetCompletedValue(d3d12_fence_iface *iface)
+ {
+     struct d3d12_fence *fence = impl_from_ID3D12Fence1(iface);
+@@ -1402,6 +1453,7 @@
+         ERR("Failed to lock mutex, error %d.\n", rc);
+         return 0;
+     }
++    d3d12_fence_wait_in_poll_locked(fence);
+     completed_value = fence->virtual_value;
+     pthread_mutex_unlock(&fence->mutex);
+ 

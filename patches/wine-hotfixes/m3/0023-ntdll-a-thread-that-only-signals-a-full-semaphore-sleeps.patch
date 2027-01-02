@@ -1,0 +1,66 @@
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2560,6 +2560,31 @@
+ }
+ 
+ 
++/* A thread whose signal finds the semaphore full gets its error at once, with no wait. One that only tries again, as the
++ * thread behind FSR's frame latency object does in a game that never waits for that object, keeps its CPU busy at its
++ * top clock for as long as the game runs. Past 64 such errors in a row, each within 2 us of the last one's end, it gives
++ * the CPU up for a moment that grows to half a millisecond: whoever waits for the semaphore has all it holds left. */
++static void sleep_in_full_signals( ULONGLONG start )
++{
++    static __thread unsigned int fails;
++    static __thread ULONGLONG last;
++    struct timespec t = { 0, 1000 };
++
++    if (!start)  /* a signal that went through */
++    {
++        fails = 0;
++        return;
++    }
++    fails = start - last < 20 ? fails + 1 : 0;
++    if (fails >= 64)
++    {
++        t.tv_nsec *= min( fails - 63, 500 );
++        nanosleep( &t, NULL );
++    }
++    last = monotonic_counter();
++}
++
++
+ /******************************************************************
+  *		NtSignalAndWaitForSingleObject (NTDLL.@)
+  */
+@@ -2568,20 +2593,23 @@
+ {
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
++    ULONGLONG start = monotonic_counter();
+     NTSTATUS ret;
+ 
+     TRACE( "signal %p, wait %p, alertable %u, timeout %s\n", signal, wait, alertable, debugstr_timeout(timeout) );
+ 
+     if (!signal) return STATUS_INVALID_HANDLE;
+ 
+-    if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) != STATUS_NOT_IMPLEMENTED)
+-        return ret;
+-
+-    if (alertable) flags |= SELECT_ALERTABLE;
+-    select_op.signal_and_wait.op = SELECT_SIGNAL_AND_WAIT;
+-    select_op.signal_and_wait.wait = wine_server_obj_handle( wait );
+-    select_op.signal_and_wait.signal = wine_server_obj_handle( signal );
+-    return server_wait( &select_op, sizeof(select_op.signal_and_wait), flags, timeout );
++    if ((ret = inproc_signal_and_wait( signal, wait, alertable, timeout )) == STATUS_NOT_IMPLEMENTED)
++    {
++        if (alertable) flags |= SELECT_ALERTABLE;
++        select_op.signal_and_wait.op = SELECT_SIGNAL_AND_WAIT;
++        select_op.signal_and_wait.wait = wine_server_obj_handle( wait );
++        select_op.signal_and_wait.signal = wine_server_obj_handle( signal );
++        ret = server_wait( &select_op, sizeof(select_op.signal_and_wait), flags, timeout );
++    }
++    sleep_in_full_signals( ret == STATUS_SEMAPHORE_LIMIT_EXCEEDED ? start : 0 );
++    return ret;
+ }
+ 
+ 
