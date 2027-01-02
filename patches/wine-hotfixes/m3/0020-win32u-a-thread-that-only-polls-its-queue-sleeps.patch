@@ -1,0 +1,47 @@
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -3668,15 +3668,35 @@
+     return NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 ) != WAIT_FAILED;
+ }
+ 
++/* The yield of a PeekMessage() that found nothing. A thread that only polls its queue waits for something that is no
++ * message, and keeps its CPU busy at its top clock until it comes: past 64 polls in a row, each begun within half a us
++ * of the last one's end, it gives the CPU up for a moment instead, as ntdll's yield_in_spin() does. A program that looks
++ * for messages between the steps of its work goes on at full speed, unless a step is shorter than that. */
++static void yield_after_empty_peek( const LARGE_INTEGER *start )
++{
++    static __thread unsigned int polls;
++    static __thread LONGLONG last;
++    static const struct timespec t = { 0, 1000 };
++    LARGE_INTEGER now;
++
++    polls = start->QuadPart - last < 5 ? polls + 1 : 0;
++    if (polls < 64) NtYieldExecution();
++    else nanosleep( &t, NULL );
++    NtQueryPerformanceCounter( &now, NULL );
++    last = now.QuadPart;
++}
++
+ /***********************************************************************
+  *           NtUserPeekMessage  (win32u.@)
+  */
+ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, UINT flags )
+ {
+     struct peek_message_filter filter = {.hwnd = hwnd, .first = first, .last = last, .flags = flags};
++    LARGE_INTEGER start;
+     MSG msg;
+     int ret;
+ 
++    NtQueryPerformanceCounter( &start, NULL );
+     user_check_not_lock();
+     check_for_driver_events();
+ 
+@@ -3696,7 +3716,7 @@
+                 params.locks = *(DWORD *)ret_ptr;
+                 params.restore = TRUE;
+             }
+-            NtYieldExecution();
++            yield_after_empty_peek( &start );
+             KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len );
+         }
+         return FALSE;
